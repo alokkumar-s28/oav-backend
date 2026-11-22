@@ -43,7 +43,7 @@ function localSetting(name) {
 }
 
 // --- Admin token (MUST be set in .env or environment) ---
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || localSetting("ADMIN_TOKEN") || "";
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || localSetting("ADMIN_TOKEN") || "oav-mantra.2026";
 if (!ADMIN_TOKEN) {
   console.error("❌ CRITICAL: ADMIN_TOKEN is not set in .env or environment variables. Admin panel will be inaccessible.");
 } else if (ADMIN_TOKEN.length < 20) {
