@@ -1516,7 +1516,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     let requested = decodeURIComponent((url.pathname === "/" || url.pathname === "/index" || url.pathname === "/Index") ? "/index.html" : url.pathname);
-    requested = requested.replace(/^[/\\]+/, "");
+    requested = requested.replace(/^[/\\]+|[/\\]+$/g, "");
     let filePath = path.resolve(FRONTEND_ROOT, requested);
 
     // If requested file doesn't exist directly, check with .html or case-insensitively
