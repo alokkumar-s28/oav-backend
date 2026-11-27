@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS public.students (
     city VARCHAR(100) NOT NULL,
     school VARCHAR(200),
     photo TEXT,
-    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended')),
+    drive_photo_url TEXT,
+    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS public.payments (
     enrollment_id VARCHAR(50) NOT NULL REFERENCES public.students(enrollment_id) ON DELETE CASCADE,
     amount NUMERIC(10, 2) NOT NULL DEFAULT 500.00 CHECK (amount > 0),
     transaction_id VARCHAR(100) NOT NULL UNIQUE,
+    payment_screenshot TEXT,
+    drive_file_url TEXT,
     payment_date VARCHAR(50) NOT NULL DEFAULT CURRENT_DATE::TEXT,
     payment_method VARCHAR(30) NOT NULL DEFAULT 'quickupi' CHECK (payment_method IN ('quickupi', 'qr', 'netbanking', 'card')),
     status VARCHAR(30) NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'verified', 'rejected')),
@@ -129,6 +132,7 @@ CREATE TABLE IF NOT EXISTS public.quiz_results (
 CREATE INDEX IF NOT EXISTS idx_quiz_results_enrollment ON public.quiz_results(enrollment_id);
 
 -- 9. ROW LEVEL SECURITY (RLS) POLICIES FOR SUPABASE
+-- Note: For production hardening once SUPABASE_SERVICE_ROLE_KEY is configured, apply supabase/harden_rls.sql.
 ALTER TABLE public.students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.courses ENABLE ROW LEVEL SECURITY;

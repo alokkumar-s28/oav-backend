@@ -270,6 +270,78 @@ async function sendAdminNotificationEmail({ eventType, student, payment, req, ex
   }
 }
 
+function escHtmlServer(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function sendStudentStatusEmail({ to, studentName, enrollmentId, studentClass, status }) {
+  const email = String(to || "").trim();
+  if (!email || !email.includes("@")) {
+    return { sent: false, error: "Student email address not available." };
+  }
+  if (!nodemailer || !SMTP_USER || !SMTP_PASS) {
+    return { sent: false, error: "SMTP credentials not configured." };
+  }
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: { user: SMTP_USER, pass: SMTP_PASS }
+    });
+    const isApproved = status === "active" || status === "verified";
+    const subject = isApproved
+      ? `[OAV Mantra] ✅ Payment Verified & Account Unlocked (${enrollmentId})`
+      : `[OAV Mantra] ❌ Payment Verification Update (${enrollmentId})`;
+    const badgeColor = isApproved ? "#16a34a" : "#dc2626";
+    const heading = isApproved ? "Welcome to OAV Mantra Classes!" : "Payment Verification Issue";
+    const bodyText = isApproved
+      ? `Great news! Your ₹500 enrollment fee has been verified. Your Class ${escHtmlServer(studentClass || "")} Study Portal is now unlocked.`
+      : `We could not verify your payment proof for Enrollment ID <strong>${escHtmlServer(enrollmentId)}</strong>. Please contact our support team at <strong>+91 89175 31123</strong> or re-submit valid transaction details.`;
+
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background: #ffffff;">
+        <div style="background: linear-gradient(135deg, #1e293b, #0f172a); padding: 24px; text-align: center; color: #ffffff;">
+          <h1 style="margin: 0; font-size: 22px;">OAV MANTRA</h1>
+          <p style="margin: 6px 0 0; color: #94a3b8; font-size: 13px;">Student Admission & Portal Notification</p>
+        </div>
+        <div style="padding: 24px;">
+          <div style="display: inline-block; padding: 6px 14px; background: ${badgeColor}; color: #fff; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 14px;">
+            ${isApproved ? "PAYMENT VERIFIED" : "VERIFICATION REJECTED"}
+          </div>
+          <h2 style="margin: 0 0 12px; color: #0f172a; font-size: 18px;">Hello ${escHtmlServer(studentName || "Student")},</h2>
+          <p style="margin: 0 0 16px; color: #334155; font-size: 14px; line-height: 1.6;">${bodyText}</p>
+          <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; font-size: 13px; color: #1e293b; margin-bottom: 18px;">
+            <div><strong>Enrollment ID:</strong> ${escHtmlServer(enrollmentId)}</div>
+            <div><strong>Class:</strong> Class ${escHtmlServer(studentClass || "VI")}</div>
+          </div>
+          <div style="text-align: center;">
+            <a href="https://oavmantra.vercel.app/login" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; font-size: 14px;">
+              Open Student Portal
+            </a>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const info = await transporter.sendMail({
+      from: `"OAV Mantra" <${SMTP_USER}>`,
+      to: email,
+      subject,
+      html
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error(`[Email Service] Student status email error:`, err.message);
+    return { sent: false, error: err.message };
+  }
+}
+
 // --- Database connection ---
 const db = new DatabaseSync(dbPath);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
@@ -360,25 +432,31 @@ db.exec(`
 try {
   const lessonSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='lessons'").get()?.sql || "";
   if (lessonSql.includes("CHECK(lesson_type IN ('video','document','quiz'))")) {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS lessons_migrated (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        course_id INTEGER NOT NULL,
-        student_class TEXT NOT NULL DEFAULT 'VI',
-        subject TEXT NOT NULL DEFAULT 'General',
-        title TEXT NOT NULL,
-        video_url TEXT,
-        duration_minutes INTEGER NOT NULL DEFAULT 15,
-        lesson_type TEXT NOT NULL DEFAULT 'video',
-        description TEXT DEFAULT '',
-        position INTEGER NOT NULL DEFAULT 1,
-        FOREIGN KEY(course_id) REFERENCES courses(id)
-      );
-      INSERT INTO lessons_migrated (id, course_id, student_class, subject, title, video_url, duration_minutes, lesson_type, description, position)
-      SELECT id, course_id, student_class, subject, title, video_url, duration_minutes, lesson_type, description, position FROM lessons;
-      DROP TABLE lessons;
-      ALTER TABLE lessons_migrated RENAME TO lessons;
-    `);
+    db.exec("PRAGMA foreign_keys = OFF;");
+    try {
+      db.exec(`
+        DROP TABLE IF EXISTS lessons_migrated;
+        CREATE TABLE lessons_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          course_id INTEGER NOT NULL,
+          student_class TEXT NOT NULL DEFAULT 'VI',
+          subject TEXT NOT NULL DEFAULT 'General',
+          title TEXT NOT NULL,
+          video_url TEXT,
+          duration_minutes INTEGER NOT NULL DEFAULT 15,
+          lesson_type TEXT NOT NULL DEFAULT 'video',
+          description TEXT DEFAULT '',
+          position INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY(course_id) REFERENCES courses(id)
+        );
+        INSERT INTO lessons_migrated (id, course_id, student_class, subject, title, video_url, duration_minutes, lesson_type, description, position)
+        SELECT id, course_id, student_class, subject, title, video_url, duration_minutes, lesson_type, description, position FROM lessons;
+        DROP TABLE lessons;
+        ALTER TABLE lessons_migrated RENAME TO lessons;
+      `);
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
   }
 
   const lessonCols = db.prepare("PRAGMA table_info(lessons)").all().map(c => c.name);
@@ -395,54 +473,68 @@ try {
     db.exec("ALTER TABLE lessons ADD COLUMN description TEXT DEFAULT ''");
   }
 
-  // Ensure photo column exists on students table
+  // Ensure photo and drive_photo_url columns exist on students table
   const studentCols = db.prepare("PRAGMA table_info(students)").all().map(c => c.name);
   if (!studentCols.includes("photo")) {
     db.exec("ALTER TABLE students ADD COLUMN photo TEXT");
   }
+  if (!studentCols.includes("drive_photo_url")) {
+    db.exec("ALTER TABLE students ADD COLUMN drive_photo_url TEXT");
+    console.log("[Migration] ✅ Added drive_photo_url column to students table.");
+  }
 
-  // Migrate students table CHECK constraint to include 'rejected'
+  // Migrate students table CHECK constraint to include 'rejected' safely with FK disabled
   const studentSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='students'").get()?.sql || "";
   if (studentSql.includes("CHECK") && !studentSql.includes("'rejected'")) {
     console.log("[Migration] Updating students table CHECK constraint to include 'rejected' status...");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS students_migrated (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        enrollment_id TEXT NOT NULL UNIQUE,
-        full_name TEXT NOT NULL,
-        mobile TEXT NOT NULL,
-        email TEXT NOT NULL,
-        student_class TEXT NOT NULL,
-        school_type TEXT,
-        city TEXT NOT NULL,
-        school TEXT,
-        status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','suspended','rejected')),
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        photo TEXT
-      );
-      INSERT INTO students_migrated (id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo)
-      SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo FROM students;
-      DROP TABLE students;
-      ALTER TABLE students_migrated RENAME TO students;
-    `);
-    console.log("[Migration] ✅ Students table CHECK constraint updated.");
+    db.exec("PRAGMA foreign_keys = OFF;");
+    try {
+      db.exec(`
+        DROP TABLE IF EXISTS students_migrated;
+        CREATE TABLE students_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          enrollment_id TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL,
+          mobile TEXT NOT NULL,
+          email TEXT NOT NULL,
+          student_class TEXT NOT NULL,
+          school_type TEXT,
+          city TEXT NOT NULL,
+          school TEXT,
+          status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','suspended','rejected')),
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          photo TEXT,
+          drive_photo_url TEXT
+        );
+        INSERT INTO students_migrated (id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url)
+        SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url FROM students;
+        DROP TABLE students;
+        ALTER TABLE students_migrated RENAME TO students;
+      `);
+      console.log("[Migration] ✅ Students table CHECK constraint updated.");
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
+  } else {
+    db.exec("DROP TABLE IF EXISTS students_migrated;");
   }
 
-  // Note: Old default/fake lesson cleanup removed — lessons should be managed via Admin Panel only.
-
-  // Migrate payments table: add payment_screenshot column and relax transaction_id constraint
+  // Migrate payments table: add payment_screenshot / drive_file_url columns and relax transaction_id constraint
   const paymentCols = db.prepare("PRAGMA table_info(payments)").all().map(c => c.name);
-  if (!paymentCols.includes("payment_screenshot")) {
-    console.log("[Migration] Adding payment_screenshot column and relaxing transaction_id constraint...");
-    const paymentSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments'").get()?.sql || "";
-    if (paymentSql.includes("NOT NULL UNIQUE") || !paymentSql.includes("payment_screenshot")) {
+  const paymentSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments'").get()?.sql || "";
+  if (!paymentCols.includes("payment_screenshot") || paymentSql.includes("NOT NULL UNIQUE")) {
+    console.log("[Migration] Updating payments table with screenshot support...");
+    db.exec("PRAGMA foreign_keys = OFF;");
+    try {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS payments_migrated (
+        DROP TABLE IF EXISTS payments_migrated;
+        CREATE TABLE payments_migrated (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           enrollment_id TEXT NOT NULL,
           amount INTEGER NOT NULL CHECK(amount > 0),
           transaction_id TEXT,
           payment_screenshot TEXT,
+          drive_file_url TEXT,
           payment_date TEXT NOT NULL,
           payment_method TEXT NOT NULL CHECK(payment_method IN ('quickupi','qr')),
           status TEXT NOT NULL DEFAULT 'pending_verification' CHECK(status IN ('pending_verification','verified','rejected')),
@@ -455,20 +547,12 @@ try {
         ALTER TABLE payments_migrated RENAME TO payments;
       `);
       console.log("[Migration] ✅ Payments table updated with screenshot support.");
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
     }
-  }
-
-  // Ensure Google Drive storage URL columns exist on payments and students tables
-  const currentPayCols = db.prepare("PRAGMA table_info(payments)").all().map(c => c.name);
-  if (!currentPayCols.includes("drive_file_url")) {
+  } else if (!paymentCols.includes("drive_file_url")) {
     db.exec("ALTER TABLE payments ADD COLUMN drive_file_url TEXT");
     console.log("[Migration] ✅ Added drive_file_url column to payments table.");
-  }
-
-  const currentStudentCols = db.prepare("PRAGMA table_info(students)").all().map(c => c.name);
-  if (!currentStudentCols.includes("drive_photo_url")) {
-    db.exec("ALTER TABLE students ADD COLUMN drive_photo_url TEXT");
-    console.log("[Migration] ✅ Added drive_photo_url column to students table.");
   }
 } catch (err) {
   console.warn("Migration warning:", err.message);
@@ -618,19 +702,53 @@ function allow(req) {
   return recent.length <= 120; // 120 requests per minute
 }
 
-function isAdmin(req, url) {
-  let supplied = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
-  if (!supplied && url) {
-    supplied = String(url.searchParams.get("token") || "").trim();
-  }
-  if (!ADMIN_TOKEN || supplied.length !== ADMIN_TOKEN.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(ADMIN_TOKEN));
+const ADMIN_COOKIE_NAME = "oav_admin_session";
+const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60;
+
+function safeCompareToken(a, b) {
+  const b1 = Buffer.from(String(a || ""), "utf8");
+  const b2 = Buffer.from(String(b || ""), "utf8");
+  const len = Math.max(b1.length, b2.length, 1);
+  const pad1 = Buffer.alloc(len);
+  const pad2 = Buffer.alloc(len);
+  b1.copy(pad1);
+  b2.copy(pad2);
+  return crypto.timingSafeEqual(pad1, pad2) && b1.length === b2.length;
 }
 
+function signAdminSession(exp) {
+  return crypto.createHmac("sha256", ADMIN_TOKEN || "oav-fallback-secret").update(`admin:${exp}`).digest("hex");
+}
+
+function makeAdminCookie(req, exp) {
+  const value = `${exp}.${signAdminSession(exp)}`;
+  const secure = process.env.NODE_ENV === "production" || req.socket.encrypted ? "; Secure" : "";
+  return `${ADMIN_COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SEC}${secure}`;
+}
+
+function clearAdminCookie() {
+  return `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+}
 
 function cookieValue(req, name) {
   return String(req.headers.cookie || "").split(";").map(item => item.trim())
     .find(item => item.startsWith(`${name}=`))?.slice(name.length + 1) || "";
+}
+
+function isAdmin(req, url) {
+  if (!ADMIN_TOKEN) return false;
+  let supplied = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+  if (!supplied && url) {
+    supplied = String(url.searchParams.get("token") || "").trim();
+  }
+  if (supplied && safeCompareToken(supplied, ADMIN_TOKEN)) return true;
+
+  const sessionCookie = cookieValue(req, ADMIN_COOKIE_NAME);
+  if (!sessionCookie || !sessionCookie.includes(".")) return false;
+  const [expStr, sig] = sessionCookie.split(".");
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  return safeCompareToken(sig, signAdminSession(expStr));
 }
 
 function studentSession(req) {
@@ -654,14 +772,22 @@ function clearStudentSession(res) {
   res.setHeader("Set-Cookie", "oav_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
 }
 
+function computeServerRollNo(id) {
+  const num = Number(id);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num <= 32 ? num + 32 : num;
+}
+
 function getStudent(enrollmentId) {
   if (!enrollmentId) return null;
   const cleanId = String(enrollmentId).trim().toUpperCase();
-  return db.prepare(`
-    SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, status, created_at 
+  const row = db.prepare(`
+    SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, status, created_at 
     FROM students 
     WHERE UPPER(TRIM(enrollment_id)) = ? OR UPPER(TRIM(enrollment_id)) = ?
   `).get(cleanId, cleanId.startsWith("OAV-") ? cleanId.replace(/^OAV-/, "") : `OAV-${cleanId}`);
+  if (!row) return null;
+  return { ...row, roll_no: computeServerRollNo(row.id) };
 }
 
 // --- HTTP server ---
@@ -813,24 +939,22 @@ const server = http.createServer(async (req, res) => {
     // --- Student Photo Upload (Compressed Avatar + Google Drive Storage) ---
     if (req.method === "POST" && url.pathname === "/api/student/photo") {
       const body = await readBody(req, 6_000_000);
-      let student = studentSession(req);
-      if (!student && body && body.enrollmentId) {
-        student = getStudent(body.enrollmentId);
-      }
+      const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to update your photo." });
 
       const photo = typeof body.photo === "string" ? body.photo.slice(0, 300_000) : "";
       const highResPhoto = typeof body.highResPhoto === "string" ? body.highResPhoto : (typeof body.originalPhoto === "string" ? body.originalPhoto : photo);
+      const preUploadedDriveUrl = typeof body.driveFileUrl === "string" && body.driveFileUrl.startsWith("https://drive.google.com/") ? body.driveFileUrl.trim() : "";
 
-      if (!photo || !photo.startsWith("data:image/")) {
+      if ((!photo || !photo.startsWith("data:image/")) && !preUploadedDriveUrl) {
         return send(res, 400, { error: "Invalid photo format. Please upload a valid image." });
       }
 
-      // Attempt Google Drive upload if configured
+      // Attempt Google Drive upload if configured and not already uploaded
       let driveResult = null;
       let driveError = null;
 
-      if (isGoogleDriveConfigured()) {
+      if (!preUploadedDriveUrl && isGoogleDriveConfigured()) {
         try {
           const photoToUpload = highResPhoto && highResPhoto.startsWith("data:image/") ? highResPhoto : photo;
           driveResult = await uploadStudentPhotoToDrive({
@@ -844,12 +968,10 @@ const server = http.createServer(async (req, res) => {
           console.error(`[Google Drive] Upload failed for ${student.enrollment_id}:`, err.message);
           driveError = err.message;
         }
-      } else {
-        console.log(`[Google Drive] Skipped upload for ${student.enrollment_id}: Google Drive is not configured.`);
       }
 
       // Save student photo in database (Lean storage: uses Drive URL when available to preserve database quota)
-      const drivePhotoUrl = driveResult ? (driveResult.webViewLink || driveResult.fileUrl) : null;
+      const drivePhotoUrl = preUploadedDriveUrl || (driveResult ? (driveResult.webViewLink || driveResult.fileUrl) : null);
       const photoToSave = drivePhotoUrl 
         ? drivePhotoUrl 
         : ((highResPhoto && highResPhoto.startsWith("data:image/")) 
@@ -863,7 +985,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         success: true,
         photo: photoToSave,
-        driveUploaded: Boolean(driveResult),
+        driveUploaded: Boolean(driveResult || preUploadedDriveUrl),
         driveFileUrl: drivePhotoUrl,
         driveFileName: driveResult ? driveResult.fileName : null,
         driveConfigured: isGoogleDriveConfigured(),
@@ -885,6 +1007,24 @@ const server = http.createServer(async (req, res) => {
 
     // --- Admin API endpoints ---
     if (url.pathname.startsWith("/api/admin/")) {
+      if (req.method === "GET" && url.pathname === "/api/admin/session") {
+        return send(res, 200, { authenticated: isAdmin(req, url) });
+      }
+      if (req.method === "POST" && url.pathname === "/api/admin/login") {
+        const body = await readBody(req);
+        const supplied = String(body.token || body.password || "").trim();
+        if (!ADMIN_TOKEN || !supplied || !safeCompareToken(supplied, ADMIN_TOKEN)) {
+          return send(res, 401, { error: "Invalid administrator password." });
+        }
+        const exp = Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SEC;
+        res.setHeader("Set-Cookie", makeAdminCookie(req, exp));
+        return send(res, 200, { success: true, authenticated: true });
+      }
+      if (req.method === "POST" && url.pathname === "/api/admin/logout") {
+        res.setHeader("Set-Cookie", clearAdminCookie());
+        return send(res, 200, { success: true });
+      }
+
       if (!isAdmin(req, url)) return send(res, 401, { error: "Administrator authentication required." });
 
       // Admin Overview Stats
@@ -923,7 +1063,7 @@ const server = http.createServer(async (req, res) => {
         const classFilter = clean(url.searchParams.get("class"), 10);
         const statusFilter = clean(url.searchParams.get("status"), 20);
 
-        let sql = `SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, drive_photo_url, status, created_at FROM students WHERE 1=1`;
+        let sql = `SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, drive_photo_url, status, created_at FROM students WHERE 1=1`;
         const params = [];
 
         if (query) {
@@ -941,7 +1081,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         sql += ` ORDER BY created_at DESC LIMIT 300`;
-        const students = db.prepare(sql).all(...params);
+        const students = db.prepare(sql).all(...params).map(s => ({
+          ...s,
+          roll_no: computeServerRollNo(s.id)
+        }));
         return send(res, 200, { students });
       }
 
@@ -953,7 +1096,11 @@ const server = http.createServer(async (req, res) => {
         if (!payment) return send(res, 404, { error: "Payment record not found." });
         db.prepare("UPDATE payments SET status = 'verified' WHERE id = ?").run(paymentId);
         db.prepare("UPDATE students SET status = 'active' WHERE enrollment_id = ?").run(payment.enrollment_id);
-        return send(res, 200, { success: true });
+        const st = db.prepare("SELECT full_name, email, student_class FROM students WHERE enrollment_id = ?").get(payment.enrollment_id);
+        const mailRes = st
+          ? await sendStudentStatusEmail({ to: st.email, studentName: st.full_name, enrollmentId: payment.enrollment_id, studentClass: st.student_class, status: "active" })
+          : { sent: false, error: "Student record not found" };
+        return send(res, 200, { success: true, studentNotified: mailRes.sent, emailSent: mailRes.sent, emailError: mailRes.error || null });
       }
 
       // Admin Reject Payment
@@ -964,7 +1111,11 @@ const server = http.createServer(async (req, res) => {
         if (!payment) return send(res, 404, { error: "Payment record not found." });
         db.prepare("UPDATE payments SET status = 'rejected' WHERE id = ?").run(paymentId);
         db.prepare("UPDATE students SET status = 'rejected' WHERE enrollment_id = ?").run(payment.enrollment_id);
-        return send(res, 200, { success: true });
+        const st = db.prepare("SELECT full_name, email, student_class FROM students WHERE enrollment_id = ?").get(payment.enrollment_id);
+        const mailRes = st
+          ? await sendStudentStatusEmail({ to: st.email, studentName: st.full_name, enrollmentId: payment.enrollment_id, studentClass: st.student_class, status: "rejected" })
+          : { sent: false, error: "Student record not found" };
+        return send(res, 200, { success: true, studentNotified: mailRes.sent, emailSent: mailRes.sent, emailError: mailRes.error || null });
       }
 
 
@@ -985,24 +1136,24 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === "POST" && url.pathname === "/api/admin/drive-config") {
         const body = await readBody(req);
-        const webhookUrl = clean(body.webhookUrl, 300);
-        const secretKey = clean(body.secretKey, 100);
+        const webhookUrl = clean(body.webhookUrl, 300).replace(/[\r\n\0]/g, "");
+        const secretKey = clean(body.secretKey, 100).replace(/[\r\n\0]/g, "");
         if (!webhookUrl || !webhookUrl.startsWith("https://script.google.com/")) {
           return send(res, 400, { error: "Please enter a valid Google Apps Script Web App URL (starting with https://script.google.com/)." });
         }
 
-        // Update .env file
+        // Update .env file safely
         const configPath = path.join(BACKEND_ROOT, ".env");
         if (fs.existsSync(configPath)) {
           let envContent = fs.readFileSync(configPath, "utf8");
-          if (envContent.includes("GOOGLE_DRIVE_WEBHOOK_URL=")) {
-            envContent = envContent.replace(/GOOGLE_DRIVE_WEBHOOK_URL=.*/, `GOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}`);
+          if (/^GOOGLE_DRIVE_WEBHOOK_URL=/m.test(envContent)) {
+            envContent = envContent.replace(/^GOOGLE_DRIVE_WEBHOOK_URL=.*/m, `GOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}`);
           } else {
             envContent += `\nGOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}\n`;
           }
           if (secretKey) {
-            if (envContent.includes("OAV_DRIVE_SECRET_KEY=")) {
-              envContent = envContent.replace(/OAV_DRIVE_SECRET_KEY=.*/, `OAV_DRIVE_SECRET_KEY=${secretKey}`);
+            if (/^OAV_DRIVE_SECRET_KEY=/m.test(envContent)) {
+              envContent = envContent.replace(/^OAV_DRIVE_SECRET_KEY=.*/m, `OAV_DRIVE_SECRET_KEY=${secretKey}`);
             } else {
               envContent += `\nOAV_DRIVE_SECRET_KEY=${secretKey}\n`;
             }
@@ -1368,11 +1519,14 @@ const server = http.createServer(async (req, res) => {
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to view your dashboard." });
 
-      const courses = student.status === "active"
-        ? db.prepare("SELECT id, title, subject, description FROM courses WHERE published = 1 AND student_class = ?").all(student.student_class)
-        : [];
-
       const payments = db.prepare("SELECT amount, transaction_id, payment_date, payment_method, status FROM payments WHERE enrollment_id = ? ORDER BY id DESC").all(student.enrollment_id);
+
+      if (student.status !== "active" && student.status !== "verified") {
+        clearStudentSession(res);
+        return send(res, 200, { authenticated: false, student, courses: [], payments });
+      }
+
+      const courses = db.prepare("SELECT id, title, subject, description FROM courses WHERE published = 1 AND student_class = ?").all(student.student_class);
 
       // Lessons and overall progress
       const totalLessons = db.prepare("SELECT COUNT(*) AS count FROM lessons WHERE student_class = ?").get(student.student_class).count;
@@ -1385,6 +1539,7 @@ const server = http.createServer(async (req, res) => {
       const progressPercent = totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0;
 
       return send(res, 200, {
+        authenticated: true,
         student,
         courses,
         payments,
@@ -1399,6 +1554,11 @@ const server = http.createServer(async (req, res) => {
     // --- Lessons for Class / Student ---
     if (req.method === "GET" && url.pathname === "/api/lessons") {
       const student = studentSession(req);
+      const adminOk = isAdmin(req, url);
+      const activeStudent = student && (student.status === "active" || student.status === "verified");
+      if (!activeStudent && !adminOk) {
+        return send(res, 401, { error: "Please log in with an active student account to access lessons." });
+      }
       const studentClass = clean(url.searchParams.get("class"), 10) || (student ? student.student_class : "VI");
       
       let lessons;
@@ -1426,6 +1586,11 @@ const server = http.createServer(async (req, res) => {
     // --- Study Notes for Class / Student ---
     if (req.method === "GET" && url.pathname === "/api/notes") {
       const student = studentSession(req);
+      const adminOk = isAdmin(req, url);
+      const activeStudent = student && (student.status === "active" || student.status === "verified");
+      if (!activeStudent && !adminOk) {
+        return send(res, 401, { error: "Please log in with an active student account to access study notes." });
+      }
       const studentClass = clean(url.searchParams.get("class"), 10) || (student ? student.student_class : "VI");
       const notes = db.prepare(`
         SELECT id, student_class, subject, title, file_url, content, created_at
@@ -1471,7 +1636,11 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: "Invalid lesson ID provided." });
       }
 
-      db.prepare("INSERT OR IGNORE INTO lesson_progress (enrollment_id, lesson_id) VALUES (?, ?)").run(student.enrollment_id, lessonId);
+      if (body.completed === false) {
+        db.prepare("DELETE FROM lesson_progress WHERE enrollment_id = ? AND lesson_id = ?").run(student.enrollment_id, lessonId);
+      } else {
+        db.prepare("INSERT OR IGNORE INTO lesson_progress (enrollment_id, lesson_id) VALUES (?, ?)").run(student.enrollment_id, lessonId);
+      }
 
       const total = db.prepare("SELECT COUNT(*) AS count FROM lessons WHERE student_class = ?").get(student.student_class).count;
       const completed = db.prepare(`
