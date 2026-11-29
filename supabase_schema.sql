@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS public.students (
     school VARCHAR(200),
     photo TEXT,
     drive_photo_url TEXT,
+    parent_mobile VARCHAR(20),
+    parent_name VARCHAR(120),
     status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -87,12 +89,32 @@ CREATE INDEX IF NOT EXISTS idx_lessons_type ON public.lessons(lesson_type);
 CREATE TABLE IF NOT EXISTS public.lesson_progress (
     enrollment_id VARCHAR(50) NOT NULL REFERENCES public.students(enrollment_id) ON DELETE CASCADE,
     lesson_id BIGINT NOT NULL REFERENCES public.lessons(id) ON DELETE CASCADE,
-    completed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status VARCHAR(20) NOT NULL DEFAULT 'completed' CHECK (status IN ('viewed', 'completed')),
+    viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP WITH TIME ZONE,
     watch_time_seconds INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(enrollment_id, lesson_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_lesson_progress_enrollment ON public.lesson_progress(enrollment_id);
+
+-- 5b. CLASS ALERT LOGS TABLE (tracks incomplete-class notifications to students & parents)
+CREATE TABLE IF NOT EXISTS public.class_alert_logs (
+    id BIGSERIAL PRIMARY KEY,
+    enrollment_id VARCHAR(50) NOT NULL REFERENCES public.students(enrollment_id) ON DELETE CASCADE,
+    lesson_id BIGINT NOT NULL REFERENCES public.lessons(id) ON DELETE CASCADE,
+    student_mobile VARCHAR(20),
+    parent_mobile VARCHAR(20),
+    alert_type VARCHAR(30) NOT NULL CHECK (alert_type IN ('not_viewed', 'incomplete')),
+    channel VARCHAR(30) NOT NULL DEFAULT 'multi',
+    delivery_status VARCHAR(30) NOT NULL DEFAULT 'sent',
+    provider_summary TEXT,
+    sent_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (enrollment_id, lesson_id, alert_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_alert_logs_enrollment ON public.class_alert_logs(enrollment_id);
+CREATE INDEX IF NOT EXISTS idx_class_alert_logs_sent_at ON public.class_alert_logs(sent_at DESC);
 
 -- 6. STUDY NOTES & PDF MATERIALS TABLE
 CREATE TABLE IF NOT EXISTS public.study_notes (
@@ -141,6 +163,7 @@ ALTER TABLE public.lesson_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.study_notes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.announcements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.quiz_results ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.class_alert_logs ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
 DROP POLICY IF EXISTS "Public courses policy" ON public.courses;
@@ -150,6 +173,7 @@ DROP POLICY IF EXISTS "Public students policy" ON public.students;
 DROP POLICY IF EXISTS "Public payments policy" ON public.payments;
 DROP POLICY IF EXISTS "Public lesson progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
+DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
 
 CREATE POLICY "Public announcements policy" ON public.announcements FOR ALL USING (TRUE) WITH CHECK (TRUE);
 CREATE POLICY "Public courses policy" ON public.courses FOR ALL USING (TRUE) WITH CHECK (TRUE);
@@ -158,6 +182,8 @@ CREATE POLICY "Public study notes policy" ON public.study_notes FOR ALL USING (T
 CREATE POLICY "Public students policy" ON public.students FOR ALL USING (TRUE) WITH CHECK (TRUE);
 CREATE POLICY "Public payments policy" ON public.payments FOR ALL USING (TRUE) WITH CHECK (TRUE);
 CREATE POLICY "Public lesson progress policy" ON public.lesson_progress FOR ALL USING (TRUE) WITH CHECK (TRUE);
+CREATE POLICY "Public quiz results policy" ON public.quiz_results FOR ALL USING (TRUE) WITH CHECK (TRUE);
+CREATE POLICY "Public class alert logs policy" ON public.class_alert_logs FOR ALL USING (TRUE) WITH CHECK (TRUE);
 CREATE POLICY "Public quiz results policy" ON public.quiz_results FOR ALL USING (TRUE) WITH CHECK (TRUE);
 
 -- 10. SEED DATA - CORE COURSES (CLASSES VI TO X)

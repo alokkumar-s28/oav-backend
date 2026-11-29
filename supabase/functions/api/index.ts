@@ -33,6 +33,11 @@ function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, 
   });
 }
 
+function normalizeIndianMobile(raw: unknown): string {
+  const digits = String(raw || "").replace(/\D/g, "").slice(-10);
+  return /^[6-9]\d{9}$/.test(digits) ? digits : "";
+}
+
 function generateEnrollmentId(): string {
   const num = Math.floor(100000 + Math.random() * 900000);
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -458,6 +463,41 @@ serve(async (req: Request) => {
       }, 200);
     }
 
+    // POST /student/parent-contact
+    if (pathname === "/student/parent-contact" && method === "POST") {
+      const body = await req.json();
+      const rawId = String(body.enrollmentId || body.enrollment_id || "").trim().toUpperCase();
+      const stuMob = normalizeIndianMobile(body.studentMobile || body.mobile || body.registeredMobile);
+      const parMob = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
+      const parentName = String(body.parentName || body.parent_name || "").trim().slice(0, 120);
+
+      if (!rawId) return jsonResponse({ error: "Enrollment ID is required." }, 400);
+      if (!parMob) return jsonResponse({ error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number." }, 400);
+
+      const stripped = rawId.replace(/^OAV-/i, "");
+      const { data: sList } = await supabase
+        .from("students")
+        .select("*")
+        .in("enrollment_id", [rawId, `OAV-${stripped}`, stripped]);
+
+      const student = sList && sList[0];
+      if (!student) return jsonResponse({ error: "Student profile not found." }, 404);
+      const regMob = normalizeIndianMobile(student.mobile);
+      if (!stuMob || (regMob && stuMob !== regMob)) {
+        return jsonResponse({ error: "Student mobile verification failed." }, 403);
+      }
+      if (parMob === regMob) {
+        return jsonResponse({ error: "Parent/Guardian mobile number must be different from your own registered mobile number." }, 400);
+      }
+
+      const patch: Record<string, unknown> = { parent_mobile: parMob };
+      if (parentName) patch.parent_name = parentName;
+      const { data, error } = await updateWithSchemaFallback("students", patch, "enrollment_id", student.enrollment_id);
+      if (error) return jsonResponse({ error: error.message }, 400);
+      const updated = Array.isArray(data) ? data[0] : data;
+      return jsonResponse({ success: true, parent_mobile: parMob, parent_name: parentName || updated?.parent_name || "", student: { ...updated, parent_mobile: parMob } }, 200);
+    }
+
     // GET /lessons
     if (pathname === "/lessons" && method === "GET") {
       const studentClass = url.searchParams.get("class") || "VI";
@@ -498,13 +538,15 @@ serve(async (req: Request) => {
     if (pathname === "/progress") {
       if (method === "GET") {
         const enrollmentId = url.searchParams.get("enrollment_id") || url.searchParams.get("enrollmentId");
-        if (!enrollmentId) return jsonResponse({ completed_lesson_ids: [], quiz_results: [] }, 200);
+        if (!enrollmentId) return jsonResponse({ completed_lesson_ids: [], viewed_lesson_ids: [], quiz_results: [] }, 200);
         const [lpRes, qrRes] = await Promise.all([
-          supabase.from("lesson_progress").select("lesson_id").eq("enrollment_id", enrollmentId),
+          supabase.from("lesson_progress").select("lesson_id, status, completed_at").eq("enrollment_id", enrollmentId),
           supabase.from("quiz_results").select("id, subject, score, total, created_at").eq("enrollment_id", enrollmentId).order("id", { ascending: false }),
         ]);
+        const rows = lpRes.data || [];
         return jsonResponse({
-          completed_lesson_ids: (lpRes.data || []).map((r: any) => r.lesson_id),
+          completed_lesson_ids: rows.filter((r: any) => r.status === "completed" || (r.status !== "viewed" && r.completed_at) || !("status" in r)).map((r: any) => r.lesson_id),
+          viewed_lesson_ids: rows.map((r: any) => r.lesson_id),
           quiz_results: qrRes.data || [],
         }, 200);
       }
@@ -514,17 +556,36 @@ serve(async (req: Request) => {
         const enrollment_id = body.enrollmentId || body.enrollment_id;
         const lesson_id = Number(body.lessonId || body.lesson_id);
         if (enrollment_id && lesson_id) {
-          if (body.completed === false) {
+          if (body.status === "viewed") {
+            const { data: existing } = await supabase
+              .from("lesson_progress")
+              .select("lesson_id, status, completed_at")
+              .eq("enrollment_id", enrollment_id)
+              .eq("lesson_id", lesson_id)
+              .maybeSingle();
+            if (!existing || (existing.status !== "completed" && !existing.completed_at)) {
+              await supabase.from("lesson_progress").upsert({
+                enrollment_id,
+                lesson_id,
+                status: "viewed",
+                viewed_at: new Date().toISOString(),
+                completed_at: null,
+              });
+            }
+          } else if (body.completed === false) {
             await supabase
               .from("lesson_progress")
               .delete()
               .eq("enrollment_id", enrollment_id)
               .eq("lesson_id", lesson_id);
           } else {
+            const nowIso = new Date().toISOString();
             await supabase.from("lesson_progress").upsert({
               enrollment_id,
               lesson_id,
-              completed_at: new Date().toISOString(),
+              status: "completed",
+              viewed_at: nowIso,
+              completed_at: nowIso,
             });
           }
         }

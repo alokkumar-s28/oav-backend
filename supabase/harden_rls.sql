@@ -17,6 +17,7 @@ DROP POLICY IF EXISTS "Public students policy" ON public.students;
 DROP POLICY IF EXISTS "Public payments policy" ON public.payments;
 DROP POLICY IF EXISTS "Public lesson progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
+DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
 DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
 DROP POLICY IF EXISTS "Public courses policy" ON public.courses;
 DROP POLICY IF EXISTS "Public lessons policy" ON public.lessons;

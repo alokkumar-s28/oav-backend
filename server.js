@@ -11,6 +11,11 @@ const {
   uploadPaymentScreenshotToDrive,
   getSecretKey
 } = require("./google-drive.js");
+const {
+  normalizeIndianMobile,
+  getProviderStatus,
+  dispatchStudentAndParentAlert
+} = require("./messenger.js");
 
 const PORT = Number(process.env.PORT || 3000);
 const BACKEND_ROOT = __dirname;
@@ -342,6 +347,48 @@ async function sendStudentStatusEmail({ to, studentName, enrollmentId, studentCl
   }
 }
 
+async function sendIncompleteClassEmailBackup({ student, lesson, alertType, parentMobile }) {
+  const email = String(student?.email || "").trim();
+  if (!email || !email.includes("@") || !nodemailer || !SMTP_USER || !SMTP_PASS) {
+    return { sent: false, reason: "Email transport or student email unavailable" };
+  }
+  const statusLabel = alertType === "not_viewed" ? "Not Opened Yet" : "Started But Not Completed";
+  const subject = `[OAV Mantra Alert] Class ${student.student_class} Lesson Pending: ${lesson.title}`;
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background: #ffffff;">
+      <div style="background: linear-gradient(135deg, #1e293b, #0f172a); padding: 22px; text-align: center; color: #fff;">
+        <h1 style="margin: 0; font-size: 20px;">OAV MANTRA</h1>
+        <p style="margin: 4px 0 0; color: #94a3b8; font-size: 12px;">Academic Attendance &amp; Parent Alert</p>
+      </div>
+      <div style="padding: 22px;">
+        <p style="color:#334155; font-size:14px; line-height:1.6;">
+          Dear <strong>${escHtmlServer(student.full_name)}</strong> &amp; Guardian (${escHtmlServer(student.parent_name || "Parent")}),<br>
+          The following Class <strong>${escHtmlServer(student.student_class)}</strong> lesson has not been completed within 24 hours of publishing:
+        </p>
+        <div style="background:#fff7ed; border:1px solid #fed7aa; border-radius:10px; padding:14px; margin:14px 0; font-size:14px;">
+          <div><strong>Subject:</strong> ${escHtmlServer(lesson.subject || "General")}</div>
+          <div><strong>Lesson:</strong> ${escHtmlServer(lesson.title)}</div>
+          <div><strong>Status:</strong> <span style="color:#c2410c; font-weight:700;">${statusLabel}</span></div>
+          <div><strong>Student Phone:</strong> ${escHtmlServer(student.mobile)}</div>
+          <div><strong>Parent Phone:</strong> ${escHtmlServer(parentMobile)}</div>
+        </div>
+      </div>
+    </div>
+  `;
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: { user: SMTP_USER, pass: SMTP_PASS }
+    });
+    await transporter.sendMail({ from: `"OAV Mantra Attendance" <${SMTP_USER}>`, to: email, subject, html });
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, error: err.message };
+  }
+}
+
 // --- Database connection ---
 const db = new DatabaseSync(dbPath);
 db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
@@ -390,15 +437,31 @@ db.exec(`
     lesson_type TEXT NOT NULL DEFAULT 'video',
     description TEXT DEFAULT '',
     position INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(course_id) REFERENCES courses(id)
   );
   CREATE TABLE IF NOT EXISTS lesson_progress (
     enrollment_id TEXT NOT NULL,
     lesson_id INTEGER NOT NULL,
-    completed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('viewed','completed')),
+    viewed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT,
     PRIMARY KEY(enrollment_id, lesson_id),
     FOREIGN KEY(enrollment_id) REFERENCES students(enrollment_id),
     FOREIGN KEY(lesson_id) REFERENCES lessons(id)
+  );
+  CREATE TABLE IF NOT EXISTS class_alert_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    enrollment_id TEXT NOT NULL,
+    lesson_id INTEGER NOT NULL,
+    student_mobile TEXT,
+    parent_mobile TEXT,
+    alert_type TEXT NOT NULL CHECK(alert_type IN ('not_viewed','incomplete')),
+    channel TEXT NOT NULL DEFAULT 'multi',
+    delivery_status TEXT NOT NULL DEFAULT 'sent',
+    provider_summary TEXT,
+    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(enrollment_id, lesson_id, alert_type)
   );
   CREATE TABLE IF NOT EXISTS announcements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -553,6 +616,50 @@ try {
   } else if (!paymentCols.includes("drive_file_url")) {
     db.exec("ALTER TABLE payments ADD COLUMN drive_file_url TEXT");
     console.log("[Migration] ✅ Added drive_file_url column to payments table.");
+  }
+
+  // Ensure parent contact columns exist on students table
+  const refreshedStudentCols = db.prepare("PRAGMA table_info(students)").all().map(c => c.name);
+  if (!refreshedStudentCols.includes("parent_mobile")) {
+    db.exec("ALTER TABLE students ADD COLUMN parent_mobile TEXT");
+  }
+  if (!refreshedStudentCols.includes("parent_name")) {
+    db.exec("ALTER TABLE students ADD COLUMN parent_name TEXT");
+  }
+
+  // Ensure lessons.created_at exists for 24h missed-class age calculation
+  const refreshedLessonCols = db.prepare("PRAGMA table_info(lessons)").all().map(c => c.name);
+  if (!refreshedLessonCols.includes("created_at")) {
+    db.exec("ALTER TABLE lessons ADD COLUMN created_at TEXT");
+    db.exec("UPDATE lessons SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL");
+  }
+
+  // Ensure lesson_progress supports 'viewed' status and nullable completed_at
+  const lpCols = db.prepare("PRAGMA table_info(lesson_progress)").all().map(c => c.name);
+  const lpSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='lesson_progress'").get()?.sql || "";
+  if (!lpCols.includes("status") || lpSql.includes("completed_at TEXT NOT NULL")) {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    try {
+      db.exec(`
+        DROP TABLE IF EXISTS lesson_progress_migrated;
+        CREATE TABLE lesson_progress_migrated (
+          enrollment_id TEXT NOT NULL,
+          lesson_id INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('viewed','completed')),
+          viewed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          completed_at TEXT,
+          PRIMARY KEY(enrollment_id, lesson_id),
+          FOREIGN KEY(enrollment_id) REFERENCES students(enrollment_id),
+          FOREIGN KEY(lesson_id) REFERENCES lessons(id)
+        );
+        INSERT INTO lesson_progress_migrated (enrollment_id, lesson_id, status, viewed_at, completed_at)
+        SELECT enrollment_id, lesson_id, 'completed', completed_at, completed_at FROM lesson_progress;
+        DROP TABLE lesson_progress;
+        ALTER TABLE lesson_progress_migrated RENAME TO lesson_progress;
+      `);
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
   }
 } catch (err) {
   console.warn("Migration warning:", err.message);
@@ -782,12 +889,109 @@ function getStudent(enrollmentId) {
   if (!enrollmentId) return null;
   const cleanId = String(enrollmentId).trim().toUpperCase();
   const row = db.prepare(`
-    SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, status, created_at 
+    SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, parent_mobile, parent_name, status, created_at 
     FROM students 
     WHERE UPPER(TRIM(enrollment_id)) = ? OR UPPER(TRIM(enrollment_id)) = ?
   `).get(cleanId, cleanId.startsWith("OAV-") ? cleanId.replace(/^OAV-/, "") : `OAV-${cleanId}`);
   if (!row) return null;
   return { ...row, roll_no: computeServerRollNo(row.id) };
+}
+
+async function runLocalIncompleteClassCheck({ dryRun = false, minAgeHours = 24 } = {}) {
+  const students = db.prepare(`
+    SELECT id, enrollment_id, full_name, mobile, email, student_class, parent_mobile, parent_name, status
+    FROM students WHERE status IN ('active', 'verified')
+  `).all();
+  const lessons = db.prepare("SELECT id, student_class, subject, title, created_at FROM lessons ORDER BY id DESC").all();
+  const progRows = db.prepare("SELECT enrollment_id, lesson_id, status, viewed_at, completed_at FROM lesson_progress").all();
+  const existingLogs = db.prepare("SELECT * FROM class_alert_logs ORDER BY id DESC LIMIT 250").all();
+
+  const progMap = new Map();
+  for (const r of progRows) {
+    progMap.set(`${String(r.enrollment_id).trim().toUpperCase()}:${r.lesson_id}`, r);
+  }
+  const sentSet = new Set(existingLogs.map(l => `${String(l.enrollment_id).trim().toUpperCase()}:${l.lesson_id}:${l.alert_type}`));
+
+  const cutoffMs = Date.now() - (Math.max(0, Number(minAgeHours) || 0) * 60 * 60 * 1000);
+  const overdueLessons = lessons.filter(l => {
+    if (!l.created_at) return true;
+    const norm = l.created_at.includes("T") ? l.created_at : l.created_at.replace(" ", "T") + "Z";
+    const t = new Date(norm).getTime();
+    return Number.isFinite(t) ? t <= cutoffMs : true;
+  });
+
+  const pendingItems = [];
+  const sentRecords = [];
+  let skippedAlreadyAlerted = 0;
+
+  for (const student of students) {
+    const parentMob = normalizeIndianMobile(student.parent_mobile);
+    const studentMob = normalizeIndianMobile(student.mobile);
+    const grade = String(student.student_class || "VI").trim().toUpperCase();
+    const classLessons = overdueLessons.filter(l => String(l.student_class || "").trim().toUpperCase() === grade);
+
+    for (const lesson of classLessons) {
+      const eKey = String(student.enrollment_id || "").trim().toUpperCase();
+      const prog = progMap.get(`${eKey}:${lesson.id}`);
+      const isCompleted = Boolean(prog && (prog.status === "completed" || (prog.status !== "viewed" && prog.completed_at)));
+      if (isCompleted) continue;
+
+      const alertType = prog && (prog.status === "viewed" || prog.viewed_at) ? "incomplete" : "not_viewed";
+      const dedupeKey = `${eKey}:${lesson.id}:${alertType}`;
+      if (sentSet.has(dedupeKey)) {
+        skippedAlreadyAlerted++;
+        continue;
+      }
+
+      const item = {
+        enrollment_id: student.enrollment_id,
+        full_name: student.full_name,
+        student_class: grade,
+        student_mobile: studentMob || student.mobile || "",
+        parent_mobile: parentMob || "",
+        parent_name: student.parent_name || "",
+        lesson_id: lesson.id,
+        lesson_title: lesson.title,
+        subject: lesson.subject,
+        alert_type: alertType,
+        can_send: Boolean(parentMob)
+      };
+      pendingItems.push(item);
+
+      if (!dryRun && parentMob) {
+        const dispatch = await dispatchStudentAndParentAlert({
+          student,
+          lesson,
+          alertType,
+          sendEmailBackup: sendIncompleteClassEmailBackup
+        });
+        db.prepare(`
+          INSERT OR IGNORE INTO class_alert_logs
+          (enrollment_id, lesson_id, student_mobile, parent_mobile, alert_type, channel, delivery_status, provider_summary)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(student.enrollment_id, lesson.id, dispatch.studentMobile, dispatch.parentMobile, alertType, dispatch.channel, dispatch.deliveryStatus, dispatch.summary);
+        sentSet.add(dedupeKey);
+        sentRecords.push({ ...item, delivery_status: dispatch.deliveryStatus, channel: dispatch.channel });
+      }
+    }
+  }
+
+  return {
+    checkedAt: new Date().toISOString(),
+    minAgeHours: Number(minAgeHours) || 0,
+    activeStudents: students.length,
+    studentsWithParentNumber: students.filter(s => Boolean(normalizeIndianMobile(s.parent_mobile))).length,
+    studentsMissingParentNumber: students.filter(s => !normalizeIndianMobile(s.parent_mobile)).length,
+    overdueLessonsCount: overdueLessons.length,
+    pendingCount: pendingItems.length,
+    alertsSentCount: sentRecords.length,
+    skippedAlreadyAlerted,
+    schemaReady: { hasParentColumn: true, logsTableReady: true },
+    providerStatus: getProviderStatus({ ...process.env, SMTP_USER, SMTP_PASS }),
+    pendingItems: pendingItems.slice(0, 100),
+    recentLogs: existingLogs.slice(0, 100),
+    sentRecords
+  };
 }
 
 // --- HTTP server ---
@@ -861,7 +1065,7 @@ const server = http.createServer(async (req, res) => {
 
       // 1. Primary Search: Match Enrollment ID (case-insensitive, with or without OAV- prefix) AND mobile number
       let student = db.prepare(`
-        SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, status 
+        SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, parent_mobile, parent_name, status 
         FROM students 
         WHERE (UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?)) OR UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?)))
           AND (mobile = ? OR mobile = ?)
@@ -929,6 +1133,8 @@ const server = http.createServer(async (req, res) => {
           school: student.school,
           mobile: student.mobile,
           email: student.email,
+          parent_mobile: student.parent_mobile || "",
+          parent_name: student.parent_name || "",
           photo: student.photo || "",
           status: student.status
         },
@@ -990,6 +1196,40 @@ const server = http.createServer(async (req, res) => {
         driveFileName: driveResult ? driveResult.fileName : null,
         driveConfigured: isGoogleDriveConfigured(),
         driveError: driveError
+      });
+    }
+
+    // --- Student Parent Contact Save ---
+    if (req.method === "POST" && url.pathname === "/api/student/parent-contact") {
+      const student = studentSession(req);
+      if (!student) return send(res, 401, { error: "Please log in to save Parent/Guardian mobile number." });
+
+      const body = await readBody(req);
+      const parentMobile = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
+      const parentName = clean(body.parentName || body.parent_name, 120);
+      const registeredMobile = normalizeIndianMobile(student.mobile);
+
+      if (!parentMobile) {
+        return send(res, 400, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number (starting with 6-9)." });
+      }
+      if (registeredMobile && parentMobile === registeredMobile) {
+        return send(res, 400, { error: "Parent/Guardian mobile number must be different from your own registered mobile number." });
+      }
+
+      if (parentName) {
+        db.prepare("UPDATE students SET parent_mobile = ?, parent_name = ? WHERE enrollment_id = ?")
+          .run(parentMobile, parentName, student.enrollment_id);
+      } else {
+        db.prepare("UPDATE students SET parent_mobile = ? WHERE enrollment_id = ?")
+          .run(parentMobile, student.enrollment_id);
+      }
+
+      const updatedStudent = getStudent(student.enrollment_id);
+      return send(res, 200, {
+        success: true,
+        parent_mobile: parentMobile,
+        parent_name: updatedStudent ? updatedStudent.parent_name : parentName,
+        student: updatedStudent
       });
     }
 
@@ -1063,7 +1303,7 @@ const server = http.createServer(async (req, res) => {
         const classFilter = clean(url.searchParams.get("class"), 10);
         const statusFilter = clean(url.searchParams.get("status"), 20);
 
-        let sql = `SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, drive_photo_url, status, created_at FROM students WHERE 1=1`;
+        let sql = `SELECT id, enrollment_id, full_name, mobile, parent_mobile, parent_name, email, student_class, school_type, city, school, photo, drive_photo_url, status, created_at FROM students WHERE 1=1`;
         const params = [];
 
         if (query) {
@@ -1188,11 +1428,58 @@ const server = http.createServer(async (req, res) => {
       const matchDeleteStudent = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9_-]+)$/);
       if (req.method === "DELETE" && matchDeleteStudent) {
         const enrollmentId = matchDeleteStudent[1];
+        db.prepare("DELETE FROM class_alert_logs WHERE enrollment_id = ?").run(enrollmentId);
         db.prepare("DELETE FROM lesson_progress WHERE enrollment_id = ?").run(enrollmentId);
         db.prepare("DELETE FROM quiz_results WHERE enrollment_id = ?").run(enrollmentId);
         db.prepare("DELETE FROM payments WHERE enrollment_id = ?").run(enrollmentId);
         db.prepare("DELETE FROM students WHERE enrollment_id = ?").run(enrollmentId);
         return send(res, 200, { success: true, message: `Student ${enrollmentId} permanently removed.` });
+      }
+
+      // Admin Attendance & Class Alerts Endpoints
+      if (req.method === "GET" && url.pathname === "/api/admin/alerts") {
+        const summary = await runLocalIncompleteClassCheck({ dryRun: true, minAgeHours: 24 });
+        return send(res, 200, summary);
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/admin/alerts/run") {
+        const body = await readBody(req);
+        const minAgeHours = body.minAgeHours !== undefined ? Number(body.minAgeHours) : 24;
+        const summary = await runLocalIncompleteClassCheck({ dryRun: false, minAgeHours });
+        return send(res, 200, { success: true, ...summary });
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/admin/alerts/test") {
+        const body = await readBody(req);
+        const enrollmentId = clean(body.enrollmentId || body.enrollment_id, 50);
+        const lessonId = Number(body.lessonId || body.lesson_id);
+        const alertType = body.alertType === "incomplete" ? "incomplete" : "not_viewed";
+        const student = getStudent(enrollmentId);
+        if (!student) return send(res, 404, { error: "Student not found." });
+        if (!normalizeIndianMobile(student.parent_mobile)) {
+          return send(res, 400, { error: "This student has not added a Parent/Guardian mobile number yet." });
+        }
+        const lesson = lessonId
+          ? (db.prepare("SELECT * FROM lessons WHERE id = ?").get(lessonId) || { id: lessonId, title: body.lessonTitle || "Pending Class Reminder", subject: body.subject || "Academic Class" })
+          : { id: 0, title: body.lessonTitle || "Pending Class Reminder", subject: body.subject || "Academic Class" };
+        const dispatch = await dispatchStudentAndParentAlert({
+          student,
+          lesson,
+          alertType,
+          sendEmailBackup: sendIncompleteClassEmailBackup
+        });
+        if (lesson.id) {
+          db.prepare(`
+            INSERT OR REPLACE INTO class_alert_logs
+            (enrollment_id, lesson_id, student_mobile, parent_mobile, alert_type, channel, delivery_status, provider_summary)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(student.enrollment_id, lesson.id, dispatch.studentMobile, dispatch.parentMobile, alertType, dispatch.channel, dispatch.deliveryStatus, dispatch.summary);
+        }
+        return send(res, 200, { success: true, ...dispatch });
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/admin/messaging-config") {
+        return send(res, 200, getProviderStatus({ ...process.env, SMTP_USER, SMTP_PASS }));
       }
 
       // Admin Get All Lessons (with optional class filter)
@@ -1308,14 +1595,14 @@ const server = http.createServer(async (req, res) => {
       // Admin CSV Export Endpoint
       if (req.method === "GET" && url.pathname === "/api/admin/export") {
         const rows = db.prepare(`
-          SELECT s.enrollment_id, s.full_name, s.mobile, s.email, s.student_class, s.school_type, s.city, s.school, s.status, s.created_at,
+          SELECT s.enrollment_id, s.full_name, s.mobile, s.parent_mobile, s.email, s.student_class, s.school_type, s.city, s.school, s.status, s.created_at,
                  p.transaction_id, p.amount, p.payment_date, p.payment_method, p.status as payment_status
           FROM students s
           LEFT JOIN payments p ON p.enrollment_id = s.enrollment_id
           ORDER BY s.created_at DESC
         `).all();
 
-        const headers = ["Enrollment ID", "Full Name", "Mobile", "Email", "Class", "School Board", "City/District", "School Name", "Student Status", "Registration Date", "Transaction ID", "Fee Amount", "Payment Date", "Payment Method", "Payment Status"];
+        const headers = ["Enrollment ID", "Full Name", "Mobile", "Parent Mobile", "Email", "Class", "School Board", "City/District", "School Name", "Student Status", "Registration Date", "Transaction ID", "Fee Amount", "Payment Date", "Payment Method", "Payment Status"];
         const csvLines = [headers.join(",")];
         for (const r of rows) {
           const esc = val => `"${String(val ?? "").replace(/"/g, '""')}"`;
@@ -1323,6 +1610,7 @@ const server = http.createServer(async (req, res) => {
             esc(r.enrollment_id),
             esc(r.full_name),
             esc(r.mobile),
+            esc(r.parent_mobile || ""),
             esc(r.email),
             esc(`Class ${r.student_class || ""}`),
             esc(r.school_type || "Normal"),
@@ -1533,7 +1821,7 @@ const server = http.createServer(async (req, res) => {
       const completedLessons = db.prepare(`
         SELECT COUNT(*) AS count FROM lesson_progress lp
         JOIN lessons l ON l.id = lp.lesson_id
-        WHERE lp.enrollment_id = ? AND l.student_class = ?
+        WHERE lp.enrollment_id = ? AND l.student_class = ? AND (lp.status = 'completed' OR lp.completed_at IS NOT NULL)
       `).get(student.enrollment_id, student.student_class).count;
 
       const progressPercent = totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0;
@@ -1565,7 +1853,7 @@ const server = http.createServer(async (req, res) => {
       if (student) {
         lessons = db.prepare(`
           SELECT l.id, l.title, l.subject, l.student_class, l.video_url, l.duration_minutes, l.lesson_type, l.description, l.position,
-                 CASE WHEN lp.completed_at IS NOT NULL THEN 1 ELSE 0 END AS is_completed
+                 CASE WHEN lp.status = 'completed' OR (lp.status IS NULL AND lp.completed_at IS NOT NULL) THEN 1 ELSE 0 END AS is_completed
           FROM lessons l
           LEFT JOIN lesson_progress lp ON lp.lesson_id = l.id AND lp.enrollment_id = ?
           WHERE l.student_class = ?
@@ -1609,15 +1897,17 @@ const server = http.createServer(async (req, res) => {
       if (!student) return send(res, 401, { error: "Please log in to view your progress." });
 
       const totalLessons = db.prepare("SELECT COUNT(*) AS count FROM lessons WHERE student_class = ?").get(student.student_class).count;
-      const completedRows = db.prepare(`
-        SELECT lp.lesson_id FROM lesson_progress lp
+      const viewedRows = db.prepare(`
+        SELECT lp.lesson_id, lp.status, lp.completed_at FROM lesson_progress lp
         JOIN lessons l ON l.id = lp.lesson_id
         WHERE lp.enrollment_id = ? AND l.student_class = ?
       `).all(student.enrollment_id, student.student_class);
+      const completedRows = viewedRows.filter(r => r.status === "completed" || (r.status !== "viewed" && r.completed_at));
       const quizRows = db.prepare("SELECT id, subject, score, total, created_at FROM quiz_results WHERE enrollment_id = ? ORDER BY id DESC").all(student.enrollment_id);
 
       return send(res, 200, {
         completed_lesson_ids: completedRows.map(r => r.lesson_id),
+        viewed_lesson_ids: viewedRows.map(r => r.lesson_id),
         quiz_results: quizRows,
         totalLessons,
         completedLessons: completedRows.length,
@@ -1625,7 +1915,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // --- Mark Lesson Progress ---
+    // --- Mark Lesson Progress (Viewed / Completed / Removed) ---
     if (req.method === "POST" && url.pathname === "/api/progress") {
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to record your progress." });
@@ -1636,17 +1926,31 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: "Invalid lesson ID provided." });
       }
 
-      if (body.completed === false) {
+      if (body.status === "viewed") {
+        const existing = db.prepare("SELECT status, completed_at FROM lesson_progress WHERE enrollment_id = ? AND lesson_id = ?")
+          .get(student.enrollment_id, lessonId);
+        if (!existing || (existing.status !== "completed" && !existing.completed_at)) {
+          db.prepare(`
+            INSERT INTO lesson_progress (enrollment_id, lesson_id, status, viewed_at, completed_at)
+            VALUES (?, ?, 'viewed', CURRENT_TIMESTAMP, NULL)
+            ON CONFLICT(enrollment_id, lesson_id) DO UPDATE SET viewed_at = CURRENT_TIMESTAMP
+          `).run(student.enrollment_id, lessonId);
+        }
+      } else if (body.completed === false) {
         db.prepare("DELETE FROM lesson_progress WHERE enrollment_id = ? AND lesson_id = ?").run(student.enrollment_id, lessonId);
       } else {
-        db.prepare("INSERT OR IGNORE INTO lesson_progress (enrollment_id, lesson_id) VALUES (?, ?)").run(student.enrollment_id, lessonId);
+        db.prepare(`
+          INSERT INTO lesson_progress (enrollment_id, lesson_id, status, viewed_at, completed_at)
+          VALUES (?, ?, 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+          ON CONFLICT(enrollment_id, lesson_id) DO UPDATE SET status = 'completed', completed_at = CURRENT_TIMESTAMP
+        `).run(student.enrollment_id, lessonId);
       }
 
       const total = db.prepare("SELECT COUNT(*) AS count FROM lessons WHERE student_class = ?").get(student.student_class).count;
       const completed = db.prepare(`
         SELECT COUNT(*) AS count FROM lesson_progress lp
         JOIN lessons l ON l.id = lp.lesson_id
-        WHERE lp.enrollment_id = ? AND l.student_class = ?
+        WHERE lp.enrollment_id = ? AND l.student_class = ? AND (lp.status = 'completed' OR (lp.status IS NULL AND lp.completed_at IS NOT NULL))
       `).get(student.enrollment_id, student.student_class).count;
 
       return send(res, 200, {
@@ -1655,6 +1959,19 @@ const server = http.createServer(async (req, res) => {
         totalLessons: total,
         percentage: total > 0 ? Math.round((completed / total) * 100) : 100
       });
+    }
+
+    // --- Automated Missed/Incomplete Class Alert Cron Trigger ---
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/cron/check-class-alerts") {
+      const auth = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+      const cronSecret = process.env.CRON_SECRET || "";
+      if (!isAdmin(req, url) && (!cronSecret || !safeCompareToken(auth, cronSecret))) {
+        return send(res, 401, { error: "Unauthorized cron trigger." });
+      }
+      const dryRun = url.searchParams.get("dryRun") === "1";
+      const minAgeHours = url.searchParams.has("minAgeHours") ? Number(url.searchParams.get("minAgeHours")) : 24;
+      const summary = await runLocalIncompleteClassCheck({ dryRun, minAgeHours });
+      return send(res, 200, { success: true, ...summary });
     }
 
     // --- Submit Quiz Score ---
@@ -1775,6 +2092,14 @@ Port ${PORT} is currently active and serving the OAV Mantra platform.
 });
 
 server.listen(PORT, () => {
+  // Periodic background missed-class notification checker (hourly)
+  const alertInterval = setInterval(() => {
+    runLocalIncompleteClassCheck({ dryRun: false, minAgeHours: 24 }).catch(err => {
+      console.warn("[Background Class Alert Check]:", err.message);
+    });
+  }, 60 * 60 * 1000);
+  if (typeof alertInterval.unref === "function") alertInterval.unref();
+
   console.log(`
 ============================================================
 🚀 OAV MANTRA ACADEMIC SERVER STARTED SUCCESSFULLY!
