@@ -227,9 +227,9 @@ async function resolveStudentSession(req: Request): Promise<any | null> {
   const expected = await hmacHex(secret, `student:${expStr}:${cleanId}:${nonce}`);
   if (!timingSafeEqualStr(sig, expected)) return null;
 
-  const { data: student } = await supabase.from("students").select("*").eq("enrollment_id", cleanId).single();
-  if (!student) return null;
-  const { data: allStudents } = await supabase.from("students").select("id, enrollment_id").order("id", { ascending: true });
+  const { data: student, error: stErr } = await supabase.from("students").select("*").eq("enrollment_id", cleanId).maybeSingle();
+  if (stErr || !student) return null;
+  const { data: allStudents } = await supabase.from("students").select("id, enrollment_id").order("id", { ascending: true }).limit(10000);
   const withRoll = assignRollNumbers(allStudents || [student]).find((s) => s.enrollment_id === student.enrollment_id);
   return { ...student, roll_no: withRoll?.roll_no ?? null };
 }
@@ -261,8 +261,23 @@ function safeExternalHttpUrl(rawUrl: string): string {
   try {
     const u = new URL(str);
     if (u.protocol !== "https:" && u.protocol !== "http:") return "";
-    const h = u.hostname.toLowerCase();
-    if (h === "localhost" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return "";
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      !h ||
+      h === "localhost" ||
+      h === "0.0.0.0" ||
+      h === "::1" ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^169\.254\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^(fc|fd|fe80)/i.test(h)
+    ) {
+      return "";
+    }
     return u.href;
   } catch {
     return "";
@@ -276,10 +291,35 @@ function safeDriveUrl(rawUrl: unknown): string {
     const u = new URL(str);
     if (u.protocol !== "https:") return "";
     const h = u.hostname.toLowerCase();
-    if (h === "drive.google.com" || h.endsWith(".googleusercontent.com")) return u.href;
+    if (
+      h === "drive.google.com" ||
+      h === "googleusercontent.com" ||
+      h === "docs.google.com" ||
+      h.endsWith(".googleusercontent.com")
+    ) {
+      return u.href;
+    }
     return "";
   } catch {
     return "";
+  }
+}
+
+function safeDecodeUriPart(raw: string): { ok: true; value: string } | { ok: false } {
+  try {
+    return { ok: true, value: decodeURIComponent(raw) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function cookieSecurityAttr(req: Request): string {
+  try {
+    const proto = String(req.headers.get("x-forwarded-proto") || "").toLowerCase();
+    const isHttps = proto === "https" || new URL(req.url).protocol === "https:";
+    return isHttps ? "; Secure" : "";
+  } catch {
+    return "; Secure";
   }
 }
 
@@ -344,7 +384,8 @@ serve(async (req: Request) => {
 
     // Public Aggregate Stats (zero PII)
     if (pathname === "/stats" && method === "GET") {
-      const { data: rows } = await supabase.from("students").select("city");
+      const { data: rows, error } = await supabase.from("students").select("city").limit(10000);
+      if (error) return jsonResponse(req, { error: error.message }, 500);
       const districts = new Set<string>();
       for (const r of (rows || [])) {
         const c = clean(r.city, 80);
@@ -402,7 +443,7 @@ serve(async (req: Request) => {
         return jsonResponse(req, { success: true, reused: true, enrollmentId: pendingMatch.enrollment_id }, 200);
       }
 
-      const enrollment_id = normalizeEnrollmentId(body.enrollmentId || body.enrollment_id) || generateEnrollmentId();
+      const enrollment_id = generateEnrollmentId();
       const payload = {
         enrollment_id,
         full_name,
@@ -494,12 +535,16 @@ serve(async (req: Request) => {
         payload.drive_file_url = driveFileUrl;
         payload.payment_screenshot = driveFileUrl;
       } else if (validImg?.dataUrl) {
-        payload.payment_screenshot = validImg.dataUrl.slice(0, 450_000);
+        if (validImg.dataUrl.length > 450_000) {
+          return jsonResponse(req, { error: "Screenshot exceeds inline fallback size limit and Drive relay is unavailable. Please upload a compressed image (<320 KB) or submit UTR." }, 400);
+        }
+        payload.payment_screenshot = validImg.dataUrl;
       }
 
       const { error: payErr } = await insertWithSchemaFallback("payments", payload);
       if (payErr) return jsonResponse(req, { error: payErr.message }, 400);
-      await supabase.from("students").update({ status: "payment_review" }).eq("enrollment_id", enrollment_id);
+      const { error: stUpdErr } = await supabase.from("students").update({ status: "payment_review" }).eq("enrollment_id", enrollment_id);
+      if (stUpdErr) return jsonResponse(req, { error: stUpdErr.message }, 400);
       return jsonResponse(req, { success: true, driveUploaded: Boolean(driveFileUrl), driveFileUrl: driveFileUrl || null }, 200);
     }
 
@@ -522,7 +567,7 @@ serve(async (req: Request) => {
         .from("students")
         .select("*")
         .in("enrollment_id", [rawId, `OAV-${strippedId}`, strippedId])
-        .eq("mobile", cleanMobile);
+        .in("mobile", [cleanMobile, `+91${cleanMobile}`, `91${cleanMobile}`]);
 
       if (error) return jsonResponse(req, { error: error.message }, 400);
       if (!data || data.length === 0) return jsonResponse(req, { error: "Invalid Enrollment ID or Registered Mobile number." }, 401);
@@ -545,7 +590,7 @@ serve(async (req: Request) => {
       const nonceBytes = crypto.getRandomValues(new Uint8Array(8));
       const nonce = Array.from(nonceBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
       const sig = await hmacHex(secret, `student:${exp}:${student.enrollment_id}:${nonce}`);
-      const cookieVal = `${STUDENT_COOKIE_NAME}=${encodeURIComponent(`${exp}.${student.enrollment_id}.${nonce}.${sig}`)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${STUDENT_SESSION_TTL_SEC}; Secure`;
+      const cookieVal = `${STUDENT_COOKIE_NAME}=${encodeURIComponent(`${exp}.${student.enrollment_id}.${nonce}.${sig}`)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${STUDENT_SESSION_TTL_SEC}${cookieSecurityAttr(req)}`;
 
       return jsonResponse(req, { success: true, student, redirect: "dashboard.html" }, 200, { "Set-Cookie": cookieVal });
     }
@@ -553,7 +598,7 @@ serve(async (req: Request) => {
     // POST /student/logout
     if (pathname === "/student/logout" && method === "POST") {
       return jsonResponse(req, { success: true }, 200, {
-        "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+        "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${cookieSecurityAttr(req)}`,
       });
     }
 
@@ -564,7 +609,7 @@ serve(async (req: Request) => {
       const isActive = student.status === "active" || student.status === "verified";
       if (!isActive) {
         return jsonResponse(req, { authenticated: false, status: student.status, error: "Account verification required." }, 403, {
-          "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+          "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${cookieSecurityAttr(req)}`,
         });
       }
 
@@ -577,6 +622,8 @@ serve(async (req: Request) => {
           supabase.from("payments").select("id, amount, transaction_id, payment_date, payment_method, status, drive_file_url").eq("enrollment_id", student.enrollment_id).order("id", { ascending: false }),
           supabase.from("courses").select("id, title, subject, student_class, description").eq("published", true).eq("student_class", student.student_class),
         ]);
+        if (pRes.error) return jsonResponse(req, { error: pRes.error.message }, 400);
+        if (cRes.error) return jsonResponse(req, { error: cRes.error.message }, 400);
         return jsonResponse(req, { authenticated: true, student, courses: cRes.data || [], payments: pRes.data || [] }, 200);
       }
 
@@ -619,9 +666,12 @@ serve(async (req: Request) => {
           }
         }
 
+        if (!drivePhotoUrl && validImg?.dataUrl && validImg.dataUrl.length > 350_000) {
+          return jsonResponse(req, { error: "Photo exceeds inline fallback size limit and Drive relay is unavailable. Please upload a compressed photo (<250 KB)." }, 400);
+        }
         const updatePayload: Record<string, unknown> = drivePhotoUrl
           ? { drive_photo_url: drivePhotoUrl, photo: drivePhotoUrl }
-          : { photo: validImg?.dataUrl?.slice(0, 350_000) || "" };
+          : { photo: validImg?.dataUrl || "" };
 
         const { data, error } = await updateWithSchemaFallback("students", updatePayload, "enrollment_id", student.enrollment_id);
         if (error) return jsonResponse(req, { error: error.message }, 400);
@@ -701,19 +751,23 @@ serve(async (req: Request) => {
       }
 
       if (method === "GET") {
-        const [{ data: lessons }, { data: lpRows }, { data: qrRows }] = await Promise.all([
+        const [lessonsRes, lpRes, qrRes] = await Promise.all([
           supabase.from("lessons").select("id").eq("student_class", student.student_class),
           supabase.from("lesson_progress").select("lesson_id, status, completed_at").eq("enrollment_id", student.enrollment_id),
           supabase.from("quiz_results").select("id, subject, score, total, created_at").eq("enrollment_id", student.enrollment_id).order("id", { ascending: false }),
         ]);
-        const validIds = new Set((lessons || []).map((l: any) => Number(l.id)));
-        const rows = (lpRows || []).filter((r: any) => validIds.has(Number(r.lesson_id)));
+        if (lessonsRes.error) return jsonResponse(req, { error: lessonsRes.error.message }, 400);
+        if (lpRes.error) return jsonResponse(req, { error: lpRes.error.message }, 400);
+        if (qrRes.error) return jsonResponse(req, { error: qrRes.error.message }, 400);
+        const lessons = lessonsRes.data || [];
+        const validIds = new Set(lessons.map((l: any) => Number(l.id)));
+        const rows = (lpRes.data || []).filter((r: any) => validIds.has(Number(r.lesson_id)));
         const completedIds = rows.filter((r: any) => r.status === "completed" || (r.status !== "viewed" && r.completed_at) || !("status" in r)).map((r: any) => r.lesson_id);
         return jsonResponse(req, {
           completed_lesson_ids: completedIds,
           viewed_lesson_ids: rows.map((r: any) => r.lesson_id),
-          quiz_results: qrRows || [],
-          totalLessons: (lessons || []).length,
+          quiz_results: qrRes.data || [],
+          totalLessons: lessons.length,
           completedLessons: completedIds.length,
         }, 200);
       }
@@ -724,36 +778,41 @@ serve(async (req: Request) => {
         const lesson_id = Number(body.lessonId || body.lesson_id);
         if (!Number.isInteger(lesson_id) || lesson_id < 1) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
 
-        const { data: lessonOk } = await supabase.from("lessons").select("id").eq("id", lesson_id).eq("student_class", student.student_class).maybeSingle();
+        const { data: lessonOk, error: lessonErr } = await supabase.from("lessons").select("id").eq("id", lesson_id).eq("student_class", student.student_class).maybeSingle();
+        if (lessonErr) return jsonResponse(req, { error: lessonErr.message }, 400);
         if (!lessonOk) return jsonResponse(req, { error: "Lesson not found in your registered batch." }, 403);
 
         if (body.status === "viewed") {
-          const { data: existing } = await supabase
+          const { data: existing, error: exErr } = await supabase
             .from("lesson_progress")
             .select("lesson_id, status, completed_at")
             .eq("enrollment_id", student.enrollment_id)
             .eq("lesson_id", lesson_id)
             .maybeSingle();
+          if (exErr) return jsonResponse(req, { error: exErr.message }, 400);
           if (!existing || (existing.status !== "completed" && !existing.completed_at)) {
-            await supabase.from("lesson_progress").upsert({
+            const { error: upErr } = await supabase.from("lesson_progress").upsert({
               enrollment_id: student.enrollment_id,
               lesson_id,
               status: "viewed",
               viewed_at: new Date().toISOString(),
               completed_at: null,
-            });
+            }, { onConflict: "enrollment_id,lesson_id" });
+            if (upErr) return jsonResponse(req, { error: upErr.message }, 400);
           }
         } else if (body.completed === false) {
-          await supabase.from("lesson_progress").delete().eq("enrollment_id", student.enrollment_id).eq("lesson_id", lesson_id);
+          const { error: delErr } = await supabase.from("lesson_progress").delete().eq("enrollment_id", student.enrollment_id).eq("lesson_id", lesson_id);
+          if (delErr) return jsonResponse(req, { error: delErr.message }, 400);
         } else {
           const nowIso = new Date().toISOString();
-          await supabase.from("lesson_progress").upsert({
+          const { error: upErr } = await supabase.from("lesson_progress").upsert({
             enrollment_id: student.enrollment_id,
             lesson_id,
             status: "completed",
             viewed_at: nowIso,
             completed_at: nowIso,
-          });
+          }, { onConflict: "enrollment_id,lesson_id" });
+          if (upErr) return jsonResponse(req, { error: upErr.message }, 400);
         }
         return jsonResponse(req, { success: true }, 200);
       }
@@ -803,13 +862,13 @@ serve(async (req: Request) => {
       const exp = String(Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SEC);
       const sig = await hmacHex(validAdminToken, `admin:${exp}`);
       return jsonResponse(req, { success: true, authenticated: true }, 200, {
-        "Set-Cookie": `${ADMIN_COOKIE_NAME}=${exp}.${sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SEC}; Secure`,
+        "Set-Cookie": `${ADMIN_COOKIE_NAME}=${exp}.${sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SEC}${cookieSecurityAttr(req)}`,
       });
     }
 
     if (pathname === "/admin/logout" && method === "POST") {
       return jsonResponse(req, { success: true }, 200, {
-        "Set-Cookie": `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+        "Set-Cookie": `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${cookieSecurityAttr(req)}`,
       });
     }
 
@@ -821,11 +880,13 @@ serve(async (req: Request) => {
 
     if (pathname === "/admin/overview" && method === "GET") {
       const [sRes, pRes, lRes, nRes] = await Promise.all([
-        supabase.from("students").select("status"),
-        supabase.from("payments").select("amount, status"),
-        supabase.from("lessons").select("id"),
-        supabase.from("study_notes").select("id"),
+        supabase.from("students").select("status").limit(10000),
+        supabase.from("payments").select("amount, status").limit(10000),
+        supabase.from("lessons").select("id").limit(10000),
+        supabase.from("study_notes").select("id").limit(10000),
       ]);
+      if (sRes.error) return jsonResponse(req, { error: sRes.error.message }, 500);
+      if (pRes.error) return jsonResponse(req, { error: pRes.error.message }, 500);
       const students = sRes.data || [];
       const payments = pRes.data || [];
       const verifiedRevenue = payments.filter((p: any) => p.status === "verified").reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
@@ -843,9 +904,11 @@ serve(async (req: Request) => {
 
     if (pathname === "/admin/payments" && method === "GET") {
       const [pRes, sRes] = await Promise.all([
-        supabase.from("payments").select("*").order("id", { ascending: false }),
-        supabase.from("students").select("enrollment_id, full_name, mobile, student_class, school, city, photo, drive_photo_url"),
+        supabase.from("payments").select("*").order("id", { ascending: false }).limit(10000),
+        supabase.from("students").select("enrollment_id, full_name, mobile, student_class, school, city, photo, drive_photo_url").limit(10000),
       ]);
+      if (pRes.error) return jsonResponse(req, { error: pRes.error.message }, 500);
+      if (sRes.error) return jsonResponse(req, { error: sRes.error.message }, 500);
       const map: Record<string, any> = {};
       (sRes.data || []).forEach((s: any) => { map[s.enrollment_id] = s; });
       const formatted = (pRes.data || []).map((p: any) => {
@@ -857,9 +920,11 @@ serve(async (req: Request) => {
 
     if (pathname === "/admin/students" && method === "GET") {
       const [sRes, pRes] = await Promise.all([
-        supabase.from("students").select("*").order("id", { ascending: false }),
-        supabase.from("payments").select("*").order("id", { ascending: false }),
+        supabase.from("students").select("*").order("id", { ascending: false }).limit(10000),
+        supabase.from("payments").select("*").order("id", { ascending: false }).limit(10000),
       ]);
+      if (sRes.error) return jsonResponse(req, { error: sRes.error.message }, 500);
+      if (pRes.error) return jsonResponse(req, { error: pRes.error.message }, 500);
       const students = assignRollNumbers(sRes.data || []);
       const payments = pRes.data || [];
       const formatted = students.map((s: any) => {
@@ -871,58 +936,75 @@ serve(async (req: Request) => {
 
     if (pathname.match(/^\/admin\/payments\/[^/]+\/verify$/) && method === "POST") {
       const paymentId = Number(pathname.split("/")[3]);
-      if (!Number.isInteger(paymentId)) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
-      const { data: pData } = await supabase.from("payments").select("*").eq("id", paymentId).single();
+      if (!Number.isInteger(paymentId) || paymentId < 1) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
+      const { data: pData, error: fetchErr } = await supabase.from("payments").select("*").eq("id", paymentId).maybeSingle();
+      if (fetchErr) return jsonResponse(req, { error: fetchErr.message }, 400);
       if (!pData) return jsonResponse(req, { error: "Payment record not found" }, 404);
-      await Promise.all([
+      const [pUpd, sUpd] = await Promise.all([
         supabase.from("payments").update({ status: "verified", verified_at: new Date().toISOString() }).eq("id", paymentId),
         supabase.from("students").update({ status: "active" }).eq("enrollment_id", pData.enrollment_id),
       ]);
+      if (pUpd.error) return jsonResponse(req, { error: pUpd.error.message }, 400);
+      if (sUpd.error) return jsonResponse(req, { error: sUpd.error.message }, 400);
       return jsonResponse(req, { success: true, studentNotified: false }, 200);
     }
 
     if (pathname.match(/^\/admin\/payments\/[^/]+\/reject$/) && method === "POST") {
       const paymentId = Number(pathname.split("/")[3]);
-      if (!Number.isInteger(paymentId)) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
-      const { data: pData } = await supabase.from("payments").select("*").eq("id", paymentId).single();
+      if (!Number.isInteger(paymentId) || paymentId < 1) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
+      const { data: pData, error: fetchErr } = await supabase.from("payments").select("*").eq("id", paymentId).maybeSingle();
+      if (fetchErr) return jsonResponse(req, { error: fetchErr.message }, 400);
       if (!pData) return jsonResponse(req, { error: "Payment record not found" }, 404);
-      await supabase.from("payments").update({ status: "rejected" }).eq("id", paymentId);
+      const { error: pErr } = await supabase.from("payments").update({ status: "rejected" }).eq("id", paymentId);
+      if (pErr) return jsonResponse(req, { error: pErr.message }, 400);
       const stRes = await supabase.from("students").update({ status: "rejected" }).eq("enrollment_id", pData.enrollment_id);
-      if (stRes.error) await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", pData.enrollment_id);
+      if (stRes.error) {
+        const retry = await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", pData.enrollment_id);
+        if (retry.error) return jsonResponse(req, { error: retry.error.message }, 400);
+      }
       return jsonResponse(req, { success: true, studentNotified: false }, 200);
     }
 
     if (pathname.match(/^\/admin\/students\/[^/]+\/status$/) && method === "POST") {
-      const enrollmentId = decodeURIComponent(pathname.split("/")[3] || "");
+      const decodedId = safeDecodeUriPart(pathname.split("/")[3] || "");
+      if (!decodedId.ok) return jsonResponse(req, { error: "Invalid URL encoding in enrollment ID." }, 400);
+      const enrollmentId = normalizeEnrollmentId(decodedId.value);
+      if (!enrollmentId) return jsonResponse(req, { error: "Invalid enrollment ID." }, 400);
       const body = await readJsonSafe(req);
       if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
       const status = clean(body.status, 30);
       if (!["active", "pending_payment", "payment_review", "suspended", "rejected"].includes(status)) {
         return jsonResponse(req, { error: "Invalid status value." }, 400);
       }
-      let { error } = await supabase.from("students").update({ status }).eq("enrollment_id", enrollmentId);
-      if (error && status === "rejected") {
-        const retry = await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", enrollmentId);
-        error = retry.error;
+      let res = await supabase.from("students").update({ status }).eq("enrollment_id", enrollmentId).select("enrollment_id");
+      if (res.error && status === "rejected") {
+        res = await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", enrollmentId).select("enrollment_id");
       }
-      if (error) return jsonResponse(req, { error: error.message }, 400);
+      if (res.error) return jsonResponse(req, { error: res.error.message }, 400);
+      if (!res.data || res.data.length === 0) return jsonResponse(req, { error: "Student not found." }, 404);
       return jsonResponse(req, { success: true }, 200);
     }
 
     if (pathname.startsWith("/admin/students/") && method === "DELETE") {
-      const idOrEnrollment = decodeURIComponent(pathname.split("/").pop() || "");
-      let enrollmentId = idOrEnrollment;
+      const decodedId = safeDecodeUriPart(pathname.split("/").pop() || "");
+      if (!decodedId.ok || !decodedId.value) return jsonResponse(req, { error: "Invalid student identifier." }, 400);
+      const idOrEnrollment = decodedId.value;
+      let enrollmentId = normalizeEnrollmentId(idOrEnrollment);
       if (/^\d+$/.test(idOrEnrollment)) {
-        const { data: s } = await supabase.from("students").select("enrollment_id").eq("id", idOrEnrollment).single();
-        if (s) enrollmentId = s.enrollment_id;
+        const { data: s, error: findErr } = await supabase.from("students").select("enrollment_id").eq("id", Number(idOrEnrollment)).maybeSingle();
+        if (findErr) return jsonResponse(req, { error: findErr.message }, 400);
+        if (!s) return jsonResponse(req, { error: "Student record not found." }, 404);
+        enrollmentId = s.enrollment_id;
       }
+      if (!enrollmentId) return jsonResponse(req, { error: "Invalid student identifier." }, 400);
       await Promise.all([
         supabase.from("class_alert_logs").delete().eq("enrollment_id", enrollmentId),
         supabase.from("payments").delete().eq("enrollment_id", enrollmentId),
         supabase.from("lesson_progress").delete().eq("enrollment_id", enrollmentId),
         supabase.from("quiz_results").delete().eq("enrollment_id", enrollmentId),
-        supabase.from("students").delete().eq("enrollment_id", enrollmentId),
       ]);
+      const { error: delErr } = await supabase.from("students").delete().eq("enrollment_id", enrollmentId);
+      if (delErr) return jsonResponse(req, { error: delErr.message }, 400);
       return jsonResponse(req, { success: true }, 200);
     }
 
@@ -954,7 +1036,7 @@ serve(async (req: Request) => {
 
     if (pathname.startsWith("/admin/lessons/") && method === "DELETE") {
       const id = Number(pathname.split("/").pop());
-      if (!Number.isInteger(id)) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
+      if (!Number.isInteger(id) || id < 1) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
       await supabase.from("class_alert_logs").delete().eq("lesson_id", id);
       await supabase.from("lesson_progress").delete().eq("lesson_id", id);
       const { error } = await supabase.from("lessons").delete().eq("id", id);
@@ -991,7 +1073,7 @@ serve(async (req: Request) => {
 
     if (pathname.startsWith("/admin/notes/") && method === "DELETE") {
       const id = Number(pathname.split("/").pop());
-      if (!Number.isInteger(id)) return jsonResponse(req, { error: "Invalid note ID." }, 400);
+      if (!Number.isInteger(id) || id < 1) return jsonResponse(req, { error: "Invalid note ID." }, 400);
       const { error } = await supabase.from("study_notes").delete().eq("id", id);
       if (error) return jsonResponse(req, { error: error.message }, 400);
       return jsonResponse(req, { success: true }, 200);
