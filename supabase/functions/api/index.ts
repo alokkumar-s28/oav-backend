@@ -46,13 +46,18 @@ const LEGACY_ROLL_MAP: Record<string, string> = {
   "OAV-223455-QT71": "32",
 };
 
-const supabaseUrl = Deno.env.get("SUPABASE_URL") || "https://bnlymzocydhmpuzmiwlz.supabase.co";
-const supabaseKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_ANON_KEY") || "").trim();
+function getEnv(key: string): string {
+  const denoObj = (globalThis as { Deno?: { env?: { get(k: string): string | undefined } } }).Deno;
+  return String(denoObj?.env?.get(key) || "").trim();
+}
+
+const supabaseUrl = getEnv("SUPABASE_URL") || "https://bnlymzocydhmpuzmiwlz.supabase.co";
+const supabaseKey = getEnv("SUPABASE_SERVICE_ROLE_KEY") || getEnv("SUPABASE_ANON_KEY");
 const supabase = createClient(supabaseUrl, supabaseKey || "missing-key");
 
 function getAllowedCorsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get("origin") || "";
-  const extra = (Deno.env.get("ALLOWED_ORIGINS") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const extra = getEnv("ALLOWED_ORIGINS").split(",").map((s) => s.trim()).filter(Boolean);
   const allowed = [
     "https://oavmantra.vercel.app",
     "http://localhost:3000",
@@ -193,7 +198,7 @@ function parseCookies(req: Request): Record<string, string> {
 }
 
 function getStudentSessionSecret(): string {
-  return (Deno.env.get("STUDENT_SESSION_SECRET") || Deno.env.get("ADMIN_TOKEN") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
+  return getEnv("STUDENT_SESSION_SECRET") || getEnv("ADMIN_TOKEN") || getEnv("SUPABASE_SERVICE_ROLE_KEY");
 }
 
 async function isAdminAuthorized(req: Request, validToken: string): Promise<boolean> {
@@ -468,7 +473,8 @@ serve(async (req: Request) => {
       const enrollment_id = normalizeEnrollmentId(body.enrollmentId || body.enrollment_id);
       if (!enrollment_id) return jsonResponse(req, { error: "A valid Enrollment ID is required." }, 400);
 
-      const { data: stRow } = await supabase.from("students").select("enrollment_id, full_name, student_class, status").eq("enrollment_id", enrollment_id).single();
+      const { data: stRow, error: stErr } = await supabase.from("students").select("enrollment_id, full_name, student_class, status").eq("enrollment_id", enrollment_id).maybeSingle();
+      if (stErr) return jsonResponse(req, { error: stErr.message }, 400);
       if (!stRow) return jsonResponse(req, { error: "Enrollment ID not found." }, 404);
       if (stRow.status === "active" || stRow.status === "verified") {
         return jsonResponse(req, { error: "This account is already verified and active." }, 409);
@@ -492,8 +498,8 @@ serve(async (req: Request) => {
 
       const txnToSave = hasTx ? rawTx : `PROOF-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
       let driveFileUrl = preUploadedDriveUrl;
-      const driveWebhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
-      const driveSecretKey = (Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim();
+      const driveWebhookUrl = getEnv("GOOGLE_DRIVE_WEBHOOK_URL");
+      const driveSecretKey = getEnv("OAV_DRIVE_SECRET_KEY");
 
       if (!driveFileUrl && driveWebhookUrl && driveSecretKey && validImg?.dataUrl) {
         try {
@@ -641,8 +647,8 @@ serve(async (req: Request) => {
         }
 
         let drivePhotoUrl = preUploadedDriveUrl;
-        const driveWebhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
-        const driveSecretKey = (Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim();
+        const driveWebhookUrl = getEnv("GOOGLE_DRIVE_WEBHOOK_URL");
+        const driveSecretKey = getEnv("OAV_DRIVE_SECRET_KEY");
         if (!drivePhotoUrl && driveWebhookUrl && driveSecretKey && validImg?.dataUrl) {
           try {
             const driveRes = await fetch(driveWebhookUrl, {
@@ -696,7 +702,7 @@ serve(async (req: Request) => {
       }
     }
 
-    const validAdminToken = (Deno.env.get("ADMIN_TOKEN") || "").trim();
+    const validAdminToken = getEnv("ADMIN_TOKEN");
 
     // GET /lessons (Active student -> own class only, or Verified Admin)
     if (pathname === "/lessons" && method === "GET") {
@@ -985,8 +991,9 @@ serve(async (req: Request) => {
       return jsonResponse(req, { success: true }, 200);
     }
 
-    if (pathname.startsWith("/admin/students/") && method === "DELETE") {
-      const decodedId = safeDecodeUriPart(pathname.split("/").pop() || "");
+    const delStudentMatch = pathname.match(/^\/admin\/students\/([^/]+)$/);
+    if (delStudentMatch && method === "DELETE") {
+      const decodedId = safeDecodeUriPart(delStudentMatch[1] || "");
       if (!decodedId.ok || !decodedId.value) return jsonResponse(req, { error: "Invalid student identifier." }, 400);
       const idOrEnrollment = decodedId.value;
       let enrollmentId = normalizeEnrollmentId(idOrEnrollment);
@@ -997,14 +1004,17 @@ serve(async (req: Request) => {
         enrollmentId = s.enrollment_id;
       }
       if (!enrollmentId) return jsonResponse(req, { error: "Invalid student identifier." }, 400);
-      await Promise.all([
+      const childResults = await Promise.all([
         supabase.from("class_alert_logs").delete().eq("enrollment_id", enrollmentId),
         supabase.from("payments").delete().eq("enrollment_id", enrollmentId),
         supabase.from("lesson_progress").delete().eq("enrollment_id", enrollmentId),
         supabase.from("quiz_results").delete().eq("enrollment_id", enrollmentId),
       ]);
-      const { error: delErr } = await supabase.from("students").delete().eq("enrollment_id", enrollmentId);
+      const childErr = childResults.find((r) => r?.error)?.error;
+      if (childErr) return jsonResponse(req, { error: childErr.message }, 400);
+      const { data: deletedRows, error: delErr } = await supabase.from("students").delete().eq("enrollment_id", enrollmentId).select("enrollment_id");
       if (delErr) return jsonResponse(req, { error: delErr.message }, 400);
+      if (!deletedRows || deletedRows.length === 0) return jsonResponse(req, { error: "Student record not found." }, 404);
       return jsonResponse(req, { success: true }, 200);
     }
 
@@ -1034,11 +1044,14 @@ serve(async (req: Request) => {
       }
     }
 
-    if (pathname.startsWith("/admin/lessons/") && method === "DELETE") {
-      const id = Number(pathname.split("/").pop());
+    const delLessonMatch = pathname.match(/^\/admin\/lessons\/([^/]+)$/);
+    if (delLessonMatch && method === "DELETE") {
+      const id = Number(delLessonMatch[1]);
       if (!Number.isInteger(id) || id < 1) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
-      await supabase.from("class_alert_logs").delete().eq("lesson_id", id);
-      await supabase.from("lesson_progress").delete().eq("lesson_id", id);
+      const { error: logDelErr } = await supabase.from("class_alert_logs").delete().eq("lesson_id", id);
+      if (logDelErr) return jsonResponse(req, { error: logDelErr.message }, 400);
+      const { error: progDelErr } = await supabase.from("lesson_progress").delete().eq("lesson_id", id);
+      if (progDelErr) return jsonResponse(req, { error: progDelErr.message }, 400);
       const { error } = await supabase.from("lessons").delete().eq("id", id);
       if (error) return jsonResponse(req, { error: error.message }, 400);
       return jsonResponse(req, { success: true }, 200);
@@ -1071,8 +1084,9 @@ serve(async (req: Request) => {
       }
     }
 
-    if (pathname.startsWith("/admin/notes/") && method === "DELETE") {
-      const id = Number(pathname.split("/").pop());
+    const delNoteMatch = pathname.match(/^\/admin\/notes\/([^/]+)$/);
+    if (delNoteMatch && method === "DELETE") {
+      const id = Number(delNoteMatch[1]);
       if (!Number.isInteger(id) || id < 1) return jsonResponse(req, { error: "Invalid note ID." }, 400);
       const { error } = await supabase.from("study_notes").delete().eq("id", id);
       if (error) return jsonResponse(req, { error: error.message }, 400);
@@ -1085,10 +1099,11 @@ serve(async (req: Request) => {
       const title = clean(body.title, 180);
       const message = clean(body.message, 1000);
       if (!title || !message) return jsonResponse(req, { error: "Notice title and message are required." }, 400);
+      const rawType = String(body.type || "").trim().toLowerCase();
       const { error } = await supabase.from("announcements").insert([{
         title,
         message,
-        type: ["general", "urgent", "exam", "holiday", "live"].includes(body.type) ? body.type : "general",
+        type: ["general", "urgent", "exam", "holiday", "live"].includes(rawType) ? rawType : "general",
         is_active: true,
       }]);
       if (error) return jsonResponse(req, { error: error.message }, 400);
@@ -1096,8 +1111,8 @@ serve(async (req: Request) => {
     }
 
     if (pathname === "/admin/drive-config" && method === "GET") {
-      const webhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
-      const hasSecret = Boolean((Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim());
+      const webhookUrl = getEnv("GOOGLE_DRIVE_WEBHOOK_URL");
+      const hasSecret = Boolean(getEnv("OAV_DRIVE_SECRET_KEY"));
       return jsonResponse(req, {
         configured: Boolean(webhookUrl && hasSecret),
         webhookConfigured: Boolean(webhookUrl),
