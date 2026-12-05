@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS public.students (
     drive_photo_url TEXT,
     parent_mobile VARCHAR(20),
     parent_name VARCHAR(120),
-    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended', 'rejected')),
+    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'verified', 'suspended', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -153,8 +153,8 @@ CREATE TABLE IF NOT EXISTS public.quiz_results (
 
 CREATE INDEX IF NOT EXISTS idx_quiz_results_enrollment ON public.quiz_results(enrollment_id);
 
--- 9. ROW LEVEL SECURITY (RLS) POLICIES FOR SUPABASE
--- Note: For production hardening once SUPABASE_SERVICE_ROLE_KEY is configured, apply supabase/harden_rls.sql.
+-- 9. ROW LEVEL SECURITY (RLS) POLICIES FOR SUPABASE (HARDENED DEFAULT-DENY)
+-- Backend / Vercel / Edge APIs access sensitive tables via service_role.
 ALTER TABLE public.students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.courses ENABLE ROW LEVEL SECURITY;
@@ -174,17 +174,29 @@ DROP POLICY IF EXISTS "Public payments policy" ON public.payments;
 DROP POLICY IF EXISTS "Public lesson progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
 DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
+DROP POLICY IF EXISTS "Public read published courses" ON public.courses;
+DROP POLICY IF EXISTS "Public read active announcements" ON public.announcements;
 
-CREATE POLICY "Public announcements policy" ON public.announcements FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public courses policy" ON public.courses FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public lessons policy" ON public.lessons FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public study notes policy" ON public.study_notes FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public students policy" ON public.students FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public payments policy" ON public.payments FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public lesson progress policy" ON public.lesson_progress FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public quiz results policy" ON public.quiz_results FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public class alert logs policy" ON public.class_alert_logs FOR ALL USING (TRUE) WITH CHECK (TRUE);
-CREATE POLICY "Public quiz results policy" ON public.quiz_results FOR ALL USING (TRUE) WITH CHECK (TRUE);
+REVOKE ALL ON public.students FROM anon, authenticated;
+REVOKE ALL ON public.payments FROM anon, authenticated;
+REVOKE ALL ON public.lessons FROM anon, authenticated;
+REVOKE ALL ON public.study_notes FROM anon, authenticated;
+REVOKE ALL ON public.lesson_progress FROM anon, authenticated;
+REVOKE ALL ON public.quiz_results FROM anon, authenticated;
+REVOKE ALL ON public.class_alert_logs FROM anon, authenticated;
+
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT SELECT ON public.courses TO anon, authenticated;
+GRANT SELECT ON public.announcements TO anon, authenticated;
+
+CREATE POLICY "Public read published courses"
+    ON public.courses FOR SELECT
+    USING (published = TRUE);
+
+CREATE POLICY "Public read active announcements"
+    ON public.announcements FOR SELECT
+    USING (is_active = TRUE);
 
 -- 10. SEED DATA - CORE COURSES (CLASSES VI TO X)
 INSERT INTO public.courses (id, title, subject, student_class, description, published) VALUES

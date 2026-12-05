@@ -44,10 +44,11 @@ CREATE TABLE IF NOT EXISTS public.class_alert_logs (
 CREATE INDEX IF NOT EXISTS idx_class_alert_logs_enrollment ON public.class_alert_logs(enrollment_id);
 CREATE INDEX IF NOT EXISTS idx_class_alert_logs_sent_at ON public.class_alert_logs(sent_at DESC);
 
--- Enable RLS on class_alert_logs (permissive policy matching baseline until harden_rls.sql runs)
+-- Enable strict RLS on class_alert_logs (deny anon/authenticated direct access; server uses service_role)
 ALTER TABLE public.class_alert_logs ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
-CREATE POLICY "Public class alert logs policy" ON public.class_alert_logs FOR ALL USING (TRUE) WITH CHECK (TRUE);
+REVOKE ALL ON public.class_alert_logs FROM anon, authenticated;
+GRANT ALL ON public.class_alert_logs TO service_role;
 
 -- 4. Confirm migration columns
 SELECT table_name, column_name, data_type

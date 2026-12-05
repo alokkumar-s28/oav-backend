@@ -68,11 +68,11 @@ function getCredentials() {
 
 function getWebhookUrl() {
   const url = readEnvSetting("GOOGLE_DRIVE_WEBHOOK_URL");
-  return url && url.startsWith("https://") ? url : "";
+  return url && /^https:\/\/script\.google(usercontent)?\.com\//i.test(url) ? url : "";
 }
 
 function getSecretKey() {
-  return readEnvSetting("OAV_DRIVE_SECRET_KEY") || "oav_mantra_vault_secure_2026_9971";
+  return String(readEnvSetting("OAV_DRIVE_SECRET_KEY") || "").trim();
 }
 
 function getFolderId(type = "photos") {
@@ -129,23 +129,34 @@ function parseMedia(mediaData) {
     buffer = mediaData;
     base64String = mediaData.toString("base64");
   } else if (typeof mediaData === "string") {
-    const match = mediaData.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
-    if (match) {
-      mimeType = match[1];
-      base64String = match[2];
-      buffer = Buffer.from(match[2], "base64");
-    } else {
-      base64String = mediaData;
-      buffer = Buffer.from(mediaData, "base64");
+    const match = mediaData.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+    if (!match) {
+      throw new Error("Unsupported image format. Only JPEG, PNG, and WebP base64 images are permitted.");
     }
+    mimeType = match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase();
+    base64String = match[2].replace(/\s+/g, "");
+    buffer = Buffer.from(base64String, "base64");
   } else {
-    throw new Error("Invalid mediaData supplied: Expected Buffer or Base64 string.");
+    throw new Error("Invalid mediaData supplied: Expected Buffer or Base64 image string.");
+  }
+
+  if (!buffer || buffer.length < 12) {
+    throw new Error("Uploaded image buffer is empty or corrupted.");
+  }
+  if (buffer.length > 5 * 1024 * 1024) {
+    throw new Error("Uploaded image exceeds 5 MB limit.");
+  }
+
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  const isWebp = buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP";
+  if ((mimeType === "image/jpeg" && !isJpeg) || (mimeType === "image/png" && !isPng) || (mimeType === "image/webp" && !isWebp)) {
+    throw new Error("Uploaded image binary signature does not match declared JPEG/PNG/WebP type.");
   }
 
   let ext = "jpg";
   if (mimeType.includes("png")) ext = "png";
   else if (mimeType.includes("webp")) ext = "webp";
-  else if (mimeType.includes("pdf")) ext = "pdf";
 
   return { buffer, mimeType, ext, base64String };
 }
@@ -155,10 +166,11 @@ function parseMedia(mediaData) {
  */
 async function uploadViaWebhook(payload) {
   const webhookUrl = getWebhookUrl();
-  if (!webhookUrl) throw new Error("GOOGLE_DRIVE_WEBHOOK_URL not configured");
+  const secretKey = getSecretKey();
+  if (!webhookUrl || !secretKey) throw new Error("GOOGLE_DRIVE_WEBHOOK_URL or OAV_DRIVE_SECRET_KEY not configured");
 
   const securePayload = {
-    secretKey: getSecretKey(),
+    secretKey,
     ...payload
   };
 

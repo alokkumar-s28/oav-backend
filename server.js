@@ -40,19 +40,33 @@ const candidateFrontendDirs = [
 
 let FRONTEND_ROOT = candidateFrontendDirs.find(dir => fs.existsSync(path.join(dir, "index.html")) || fs.existsSync(path.join(dir, "Index.html"))) || path.resolve(BACKEND_ROOT, "..", "..", "frontend", "oav-frontend");
 
-function localSetting(name) {
+function loadLocalEnvIntoProcess() {
   const configPath = path.join(BACKEND_ROOT, ".env");
-  if (!fs.existsSync(configPath)) return "";
-  const line = fs.readFileSync(configPath, "utf8").split(/\r?\n/).find(item => item.trim().startsWith(`${name}=`));
-  return line ? line.slice(line.indexOf("=") + 1).trim().replace(/^['"]|['"]$/g, "") : "";
+  if (!fs.existsSync(configPath)) return;
+  for (const line of fs.readFileSync(configPath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || !trimmed.includes("=")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, "");
+    if (key && !process.env[key]) {
+      process.env[key] = val;
+    }
+  }
+}
+loadLocalEnvIntoProcess();
+
+function localSetting(name) {
+  return String(process.env[name] || "").trim();
 }
 
-// --- Admin token (MUST be set in .env or environment) ---
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || localSetting("ADMIN_TOKEN") || "oav-mantra.2026";
+// --- Admin token (Fail-closed: MUST be set in .env or environment, no hardcoded default) ---
+const ADMIN_TOKEN = String(process.env.ADMIN_TOKEN || "").trim();
+const SESSION_SECRET = String(process.env.SESSION_SECRET || ADMIN_TOKEN || crypto.randomBytes(32).toString("hex")).trim();
 if (!ADMIN_TOKEN) {
-  console.error("❌ CRITICAL: ADMIN_TOKEN is not set in .env or environment variables. Admin panel will be inaccessible.");
-} else if (ADMIN_TOKEN.length < 20) {
-  console.warn("⚠️  ADMIN_TOKEN is short (< 20 chars). Use a strong, random token for production.");
+  console.error("❌ CRITICAL: ADMIN_TOKEN is not set in .env or environment variables. Admin routes are disabled.");
+} else if (ADMIN_TOKEN.length < 16) {
+  console.warn("⚠️  ADMIN_TOKEN is short (< 16 chars). Use a strong, random token for production.");
 }
 
 // --- Automated Email Notification System ---
@@ -63,26 +77,28 @@ try {
   console.warn("⚠️  [Email Service] nodemailer not loaded:", e.message);
 }
 
-const ADMIN_NOTIFICATION_EMAIL = process.env.ADMIN_NOTIFICATION_EMAIL || localSetting("ADMIN_NOTIFICATION_EMAIL") || "alokkumar413q@gmail.com, oavmantra@gmail.com";
-const SMTP_HOST = process.env.SMTP_HOST || localSetting("SMTP_HOST") || "smtp.gmail.com";
-const SMTP_PORT = Number(process.env.SMTP_PORT || localSetting("SMTP_PORT") || 587);
-const SMTP_USER = process.env.SMTP_USER || localSetting("SMTP_USER") || "";
-const SMTP_PASS = process.env.SMTP_PASS || localSetting("SMTP_PASS") || "";
+const ADMIN_NOTIFICATION_EMAIL = process.env.ADMIN_NOTIFICATION_EMAIL || "oavmantra@gmail.com";
+const SMTP_HOST = process.env.SMTP_HOST || "smtp.gmail.com";
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const SMTP_USER = process.env.SMTP_USER || "";
+const SMTP_PASS = process.env.SMTP_PASS || "";
 
 async function sendAdminNotificationEmail({ eventType, student, payment, req, extraInfo }) {
   const isPayment = String(eventType || "").toLowerCase().includes("payment");
   const isLogin = String(eventType || "").toLowerCase().includes("login");
   const eventLabel = isPayment ? "PAYMENT CLAIM SUBMITTED (₹500)" : (isLogin ? "STUDENT DASHBOARD LOGIN" : "NEW STUDENT ENROLLMENT");
-  const name = payment?.studentName || student?.name || student?.full_name || "Student";
-  const enrollmentId = payment?.enrollmentId || student?.enrollmentId || student?.enrollment_id || "N/A";
-  const mobile = student?.mobile || "N/A";
-  const email = student?.email || "";
-  const studentClass = student?.class || student?.student_class || "N/A";
-  const schoolType = student?.schoolType || student?.school_type || "N/A";
-  const city = student?.city || "N/A";
-  const school = student?.school || "N/A";
-  const nowIst = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " (IST)";
-  const clientIp = req ? (req.headers?.["x-forwarded-for"] || req.socket?.remoteAddress || "Unknown") : "Unknown";
+  const rawName = String(payment?.studentName || student?.name || student?.full_name || "Student").replace(/[\r\n\0]+/g, " ").trim();
+  const rawEnrollmentId = String(payment?.enrollmentId || student?.enrollmentId || student?.enrollment_id || "N/A").replace(/[\r\n\0]+/g, " ").trim();
+  const name = escHtmlServer(rawName);
+  const enrollmentId = escHtmlServer(rawEnrollmentId);
+  const mobile = escHtmlServer(student?.mobile || "N/A");
+  const email = escHtmlServer(student?.email || "");
+  const studentClass = escHtmlServer(student?.class || student?.student_class || "N/A");
+  const schoolType = escHtmlServer(student?.schoolType || student?.school_type || "N/A");
+  const city = escHtmlServer(student?.city || "N/A");
+  const school = escHtmlServer(student?.school || "N/A");
+  const nowIst = escHtmlServer(new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " (IST)");
+  const clientIp = escHtmlServer(req ? (req.headers?.["x-forwarded-for"] || req.socket?.remoteAddress || "Unknown") : "Unknown");
 
   // Prominent Real-time Server Console Alert
   console.log(`\n======================================================`);
@@ -120,17 +136,29 @@ async function sendAdminNotificationEmail({ eventType, student, payment, req, ex
 
     let badgeColor = "#2563eb";
     let title = "A New Student Has Enrolled!";
-    let subject = `[OAV Mantra] 🎓 Enrollment Alert: ${name} (${enrollmentId})`;
+    let subject = `[OAV Mantra] Enrollment Alert: ${rawName} (${rawEnrollmentId})`.replace(/[\r\n\0]+/g, " ");
     let rowsHtml = "";
 
     if (isPayment) {
-      const hasScreenshot = Boolean(payment?.hasScreenshot || payment?.paymentScreenshot);
-      const hasTx = payment?.transactionId && payment.transactionId !== "N/A" && !payment.transactionId.includes("Not provided");
-      const proofSummary = hasScreenshot ? (hasTx ? `UTR: ${payment.transactionId} + 📸 Screenshot` : `📸 Screenshot Attached`) : `UTR: ${payment?.transactionId || "N/A"}`;
+      const hasScreenshot = Boolean(payment?.hasScreenshot || payment?.paymentScreenshot || payment?.driveFileUrl);
+      const rawTx = String(payment?.transactionId || "N/A").replace(/[\r\n\0]+/g, " ").trim();
+      const safeTx = escHtmlServer(rawTx);
+      const safePayDate = escHtmlServer(payment?.paymentDate || nowIst);
+      const safePayMethod = escHtmlServer((payment?.paymentMethod || "UPI").toUpperCase());
+      const rawDrive = String(payment?.driveFileUrl || "").trim();
+      let safeDriveUrl = "";
+      try {
+        const u = new URL(rawDrive);
+        if (u.protocol === "https:" && (u.hostname === "drive.google.com" || u.hostname.endsWith(".googleusercontent.com"))) {
+          safeDriveUrl = u.href;
+        }
+      } catch { }
+      const hasTx = rawTx && rawTx !== "N/A" && !rawTx.includes("Not provided");
+      const proofSummary = hasScreenshot ? (hasTx ? `UTR: ${rawTx} + Screenshot` : `Screenshot Attached`) : `UTR: ${rawTx || "N/A"}`;
 
       badgeColor = "#f59e0b";
       title = "Student Submitted ₹500 Payment Claim";
-      subject = `[OAV Mantra] 💰 Payment Claim: ${name} (${enrollmentId}) - ${proofSummary}`;
+      subject = `[OAV Mantra] Payment Claim: ${rawName} (${rawEnrollmentId}) - ${proofSummary}`.replace(/[\r\n\0]+/g, " ");
       rowsHtml = `
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b; width: 150px;">Student Name:</td>
@@ -142,12 +170,12 @@ async function sendAdminNotificationEmail({ eventType, student, payment, req, ex
         </tr>
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b;">Transaction / UTR:</td>
-          <td style="padding: 10px 0; color: #b45309; font-weight: bold; font-family: monospace; font-size: 16px; background: #fef3c7; padding: 6px 10px; border-radius: 6px;">${payment?.transactionId || "N/A"}</td>
+          <td style="padding: 10px 0; color: #b45309; font-weight: bold; font-family: monospace; font-size: 16px; background: #fef3c7; padding: 6px 10px; border-radius: 6px;">${safeTx || "N/A"}</td>
         </tr>
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b;">Payment Proof:</td>
           <td style="padding: 10px 0; font-weight: bold; color: ${hasScreenshot ? '#059669' : '#64748b'};">
-            ${hasScreenshot ? (payment?.driveFileUrl ? `✅ Screenshot Saved in Google Drive (<a href="${payment.driveFileUrl}" target="_blank" rel="noopener" style="color:#2563eb; text-decoration:underline;">Open in Google Drive</a>)` : '✅ Payment Screenshot Uploaded (View in Admin Panel)') : 'UTR Reference Only'}
+            ${hasScreenshot ? (safeDriveUrl ? `✅ Screenshot Saved in Google Drive (<a href="${escHtmlServer(safeDriveUrl)}" target="_blank" rel="noopener" style="color:#2563eb; text-decoration:underline;">Open in Google Drive</a>)` : '✅ Payment Screenshot Uploaded (View in Admin Panel)') : 'UTR Reference Only'}
           </td>
         </tr>
         <tr style="border-bottom: 1px solid #f1f5f9;">
@@ -156,11 +184,11 @@ async function sendAdminNotificationEmail({ eventType, student, payment, req, ex
         </tr>
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b;">Payment Method:</td>
-          <td style="padding: 10px 0; color: #0f172a;">${(payment?.paymentMethod || "UPI").toUpperCase()}</td>
+          <td style="padding: 10px 0; color: #0f172a;">${safePayMethod}</td>
         </tr>
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b;">Payment Date:</td>
-          <td style="padding: 10px 0; color: #0f172a;">${payment?.paymentDate || nowIst}</td>
+          <td style="padding: 10px 0; color: #0f172a;">${safePayDate}</td>
         </tr>
         <tr>
           <td style="padding: 10px 0; color: #64748b;">Status:</td>
@@ -170,7 +198,7 @@ async function sendAdminNotificationEmail({ eventType, student, payment, req, ex
     } else if (isLogin) {
       badgeColor = "#10b981";
       title = "Student Logged Into Study Room";
-      subject = `[OAV Mantra] 🔑 Login Alert: ${name} (${enrollmentId})`;
+      subject = `[OAV Mantra] Login Alert: ${rawName} (${rawEnrollmentId})`.replace(/[\r\n\0]+/g, " ");
       rowsHtml = `
         <tr style="border-bottom: 1px solid #f1f5f9;">
           <td style="padding: 10px 0; color: #64748b; width: 140px;">Student Name:</td>
@@ -732,18 +760,85 @@ function send(res, status, data) {
 function readBody(req, limit = 5_000_000) {
   return new Promise((resolve, reject) => {
     let data = "";
+    let rejected = false;
     req.on("data", chunk => {
+      if (rejected) return;
       data += chunk;
       if (data.length > limit) {
-        reject(new Error("Request payload too large"));
+        rejected = true;
+        const err = new Error("Request payload too large");
+        err.statusCode = 413;
+        reject(err);
         req.destroy();
       }
     });
     req.on("end", () => {
-      try { resolve(JSON.parse(data || "{}")); } catch { reject(new Error("Invalid JSON body")); }
+      if (rejected) return;
+      try {
+        resolve(JSON.parse(data || "{}"));
+      } catch {
+        const err = new Error("Invalid JSON request body");
+        err.statusCode = 400;
+        reject(err);
+      }
     });
     req.on("error", reject);
   });
+}
+
+function validateImagePayloadServer(dataUrl, maxBytes = 5 * 1024 * 1024) {
+  const raw = String(dataUrl || "").trim();
+  const match = raw.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) return { valid: false, error: "Only JPEG, PNG, and WebP images are permitted." };
+  const decl = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+  const b64 = match[2].replace(/\s+/g, "");
+  let buf;
+  try {
+    buf = Buffer.from(b64, "base64");
+  } catch {
+    return { valid: false, error: "Invalid base64 image payload." };
+  }
+  if (!buf || buf.length < 16 || buf.length > maxBytes) {
+    return { valid: false, error: "Image is empty or exceeds the 5 MB upload limit." };
+  }
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isWebp = buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP";
+  if ((decl === "jpeg" && !isJpeg) || (decl === "png" && !isPng) || (decl === "webp" && !isWebp)) {
+    return { valid: false, error: "Uploaded binary file signature does not match declared image type." };
+  }
+  return { valid: true, mimeType: `image/${decl}`, ext: decl === "jpeg" ? "jpg" : decl, dataUrl: `data:image/${decl};base64,${b64}` };
+}
+
+function safeExternalUrlServer(rawUrl) {
+  const str = String(rawUrl || "").trim();
+  if (!str) return "";
+  try {
+    const u = new URL(str);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
+function safeDriveLinkServer(rawUrl) {
+  const str = String(rawUrl || "").trim();
+  if (!str) return "";
+  try {
+    const u = new URL(str);
+    if (u.protocol !== "https:") return "";
+    if (u.hostname === "drive.google.com" || u.hostname.endsWith(".googleusercontent.com")) return u.href;
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function normalizeGradeServer(raw) {
+  const s = String(raw || "").trim().toUpperCase().replace(/^CLASS\s*/i, "");
+  const map = { "6": "VI", "7": "VII", "8": "VIII", "9": "IX", "10": "X", VI: "VI", VII: "VII", VIII: "VIII", IX: "IX", X: "X" };
+  return map[s] || "";
 }
 
 function clean(value, max = 150) {
@@ -788,25 +883,28 @@ function formatVideoUrl(url) {
 
   // Google Drive preview links
   if (trimmed.includes("drive.google.com/file/d/")) {
-    return trimmed.replace(/\/view.*$/, "/preview");
+    return safeExternalUrlServer(trimmed.replace(/\/view.*$/, "/preview"));
   }
 
-  return trimmed;
+  return safeExternalUrlServer(trimmed);
 }
 
 
-function allow(req) {
-  const key = req.socket.remoteAddress || "unknown";
+function allow(req, bucket = "global", maxPerMinute = 120) {
+  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
+  const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const previous = rateLimit.get(key) || [];
-  const recent = previous.filter(time => now - time < 60_000);
-  if (recent.length === 0) {
-    rateLimit.delete(key);
-    return true;
+  if (rateLimit.size > 2000) {
+    for (const [k, stamps] of rateLimit.entries()) {
+      const kept = stamps.filter(t => now - t < 60_000);
+      if (kept.length === 0) rateLimit.delete(k);
+      else rateLimit.set(k, kept);
+    }
   }
+  const recent = (rateLimit.get(key) || []).filter(time => now - time < 60_000);
   recent.push(now);
   rateLimit.set(key, recent);
-  return recent.length <= 120; // 120 requests per minute
+  return recent.length <= maxPerMinute;
 }
 
 const ADMIN_COOKIE_NAME = "oav_admin_session";
@@ -824,7 +922,7 @@ function safeCompareToken(a, b) {
 }
 
 function signAdminSession(exp) {
-  return crypto.createHmac("sha256", ADMIN_TOKEN || "oav-fallback-secret").update(`admin:${exp}`).digest("hex");
+  return crypto.createHmac("sha256", SESSION_SECRET).update(`admin:${exp}`).digest("hex");
 }
 
 function makeAdminCookie(req, exp) {
@@ -904,13 +1002,14 @@ async function runLocalIncompleteClassCheck({ dryRun = false, minAgeHours = 24 }
   `).all();
   const lessons = db.prepare("SELECT id, student_class, subject, title, created_at FROM lessons ORDER BY id DESC").all();
   const progRows = db.prepare("SELECT enrollment_id, lesson_id, status, viewed_at, completed_at FROM lesson_progress").all();
-  const existingLogs = db.prepare("SELECT * FROM class_alert_logs ORDER BY id DESC LIMIT 250").all();
+  const dedupLogs = db.prepare("SELECT enrollment_id, lesson_id, alert_type FROM class_alert_logs").all();
+  const existingLogs = db.prepare("SELECT * FROM class_alert_logs ORDER BY id DESC LIMIT 100").all();
 
   const progMap = new Map();
   for (const r of progRows) {
     progMap.set(`${String(r.enrollment_id).trim().toUpperCase()}:${r.lesson_id}`, r);
   }
-  const sentSet = new Set(existingLogs.map(l => `${String(l.enrollment_id).trim().toUpperCase()}:${l.lesson_id}:${l.alert_type}`));
+  const sentSet = new Set(dedupLogs.map(l => `${String(l.enrollment_id).trim().toUpperCase()}:${l.lesson_id}:${l.alert_type}`));
 
   const cutoffMs = Date.now() - (Math.max(0, Number(minAgeHours) || 0) * 60 * 60 * 1000);
   const overdueLessons = lessons.filter(l => {
@@ -1003,21 +1102,16 @@ const server = http.createServer(async (req, res) => {
     "https://oavmantra.vercel.app"
   ];
   const clientOrigin = req.headers.origin || "";
-  const isAllowedOrigin = ALLOWED_ORIGINS.includes(clientOrigin) || !clientOrigin;
-  if (isAllowedOrigin && clientOrigin) {
+  res.setHeader("Vary", "Origin");
+  if (clientOrigin && ALLOWED_ORIGINS.includes(clientOrigin)) {
     res.setHeader("Access-Control-Allow-Origin", clientOrigin);
-  } else if (!clientOrigin) {
-    // Same-origin request (no Origin header) — allow
-    res.setHeader("Access-Control-Allow-Origin", `http://${req.headers.host || "localhost:3000"}`);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
   }
-  // If origin is not allowed, do NOT set Access-Control-Allow-Origin (browser will block)
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, Cookie");
-  res.setHeader("Access-Control-Allow-Credentials", "true");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  res.setHeader("X-XSS-Protection", "1; mode=block");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
 
   if (req.method === "OPTIONS") {
@@ -1025,11 +1119,71 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  if (!allow(req)) return send(res, 429, { error: "Too many requests. Please try again in a minute." });
+  if (!allow(req, "global", 120)) return send(res, 429, { error: "Too many requests. Please try again in a minute." });
 
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
   try {
+    // --- Public Aggregate Stats (zero PII) ---
+    if (req.method === "GET" && url.pathname === "/api/stats") {
+      const rows = db.prepare("SELECT city FROM students").all();
+      const districts = new Set();
+      for (const r of rows) {
+        const c = clean(r.city, 80);
+        if (c) districts.add(c.split(",")[0].trim());
+      }
+      return send(res, 200, {
+        totalStudents: rows.length,
+        districtCount: districts.size,
+        districts: Array.from(districts)
+      });
+    }
+
+    // --- Authenticated Drive Relay ---
+    if (req.method === "POST" && url.pathname === "/api/drive-upload") {
+      if (!allow(req, "drive_upload", 20)) return send(res, 429, { error: "Rate limit exceeded." });
+      const adminOk = isAdmin(req, url);
+      const stu = adminOk ? null : studentSession(req);
+      const stuActive = stu && (stu.status === "active" || stu.status === "verified");
+      if (!adminOk && !stuActive) {
+        return send(res, 401, { error: "Authentication required to upload files to Google Drive." });
+      }
+      if (!isGoogleDriveConfigured()) {
+        return send(res, 503, { error: "Google Drive integration is not configured on the server." });
+      }
+      const body = await readBody(req, 6_000_000);
+      const rawData = typeof body.base64Data === "string" ? body.base64Data : (typeof body.photo === "string" ? body.photo : "");
+      const imgCheck = validateImagePayloadServer(rawData, 5 * 1024 * 1024);
+      if (!imgCheck.valid) return send(res, 400, { error: imgCheck.error });
+
+      const folderType = body.folderType === "payments" ? "payments" : "photos";
+      const enrollmentId = stu ? stu.enrollment_id : (clean(body.enrollmentId, 50) || "ADMIN-UPLOAD");
+      const studentName = stu ? stu.full_name : clean(body.studentName || "Admin Upload", 80);
+      const driveRes = folderType === "payments"
+        ? await uploadPaymentScreenshotToDrive({
+            screenshotData: imgCheck.dataUrl,
+            studentName,
+            enrollmentId,
+            transactionId: clean(body.transactionId, 40) || "ADMIN-TEST",
+            studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
+          })
+        : await uploadStudentPhotoToDrive({
+            photoData: imgCheck.dataUrl,
+            studentName,
+            enrollmentId,
+            studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
+          });
+      return send(res, 200, {
+        success: true,
+        fileId: driveRes.fileId,
+        fileName: driveRes.fileName,
+        fileUrl: driveRes.webViewLink || driveRes.fileUrl,
+        webViewLink: driveRes.webViewLink || driveRes.fileUrl,
+        directUrl: driveRes.directUrl,
+        embedUrl: driveRes.embedUrl
+      });
+    }
+
     // --- Student Auth: Check current active session ---
     if (req.method === "GET" && url.pathname === "/api/student/me") {
       const student = studentSession(req);
@@ -1043,6 +1197,7 @@ const server = http.createServer(async (req, res) => {
 
     // --- Student login ---
     if (req.method === "POST" && url.pathname === "/api/student/login") {
+      if (!allow(req, "student_login", 15)) return send(res, 429, { error: "Too many login attempts. Please wait a minute." });
       const body = await readBody(req);
       const rawEnrollment = clean(body.enrollmentId, 50);
       const rawMobile = clean(body.mobile, 25);
@@ -1144,27 +1299,36 @@ const server = http.createServer(async (req, res) => {
 
     // --- Student Photo Upload (Compressed Avatar + Google Drive Storage) ---
     if (req.method === "POST" && url.pathname === "/api/student/photo") {
+      if (!allow(req, "student_photo", 15)) return send(res, 429, { error: "Too many uploads. Please wait a minute." });
       const body = await readBody(req, 6_000_000);
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to update your photo." });
+      if (student.status !== "active" && student.status !== "verified") {
+        return send(res, 403, { error: "Active enrollment verification required." });
+      }
 
-      const photo = typeof body.photo === "string" ? body.photo.slice(0, 300_000) : "";
-      const highResPhoto = typeof body.highResPhoto === "string" ? body.highResPhoto : (typeof body.originalPhoto === "string" ? body.originalPhoto : photo);
-      const preUploadedDriveUrl = typeof body.driveFileUrl === "string" && body.driveFileUrl.startsWith("https://drive.google.com/") ? body.driveFileUrl.trim() : "";
+      const rawPhoto = typeof body.highResPhoto === "string" && body.highResPhoto.startsWith("data:")
+        ? body.highResPhoto
+        : (typeof body.photo === "string" ? body.photo : "");
+      const preUploadedDriveUrl = safeDriveLinkServer(body.driveFileUrl);
 
-      if ((!photo || !photo.startsWith("data:image/")) && !preUploadedDriveUrl) {
-        return send(res, 400, { error: "Invalid photo format. Please upload a valid image." });
+      if (!rawPhoto && !preUploadedDriveUrl) {
+        return send(res, 400, { error: "A valid JPEG, PNG, or WebP photo is required." });
+      }
+      let imgCheck = null;
+      if (rawPhoto) {
+        imgCheck = validateImagePayloadServer(rawPhoto, 5 * 1024 * 1024);
+        if (!imgCheck.valid) return send(res, 400, { error: imgCheck.error });
       }
 
       // Attempt Google Drive upload if configured and not already uploaded
       let driveResult = null;
       let driveError = null;
 
-      if (!preUploadedDriveUrl && isGoogleDriveConfigured()) {
+      if (!preUploadedDriveUrl && isGoogleDriveConfigured() && imgCheck) {
         try {
-          const photoToUpload = highResPhoto && highResPhoto.startsWith("data:image/") ? highResPhoto : photo;
           driveResult = await uploadStudentPhotoToDrive({
-            photoData: photoToUpload,
+            photoData: imgCheck.dataUrl,
             studentName: student.full_name,
             enrollmentId: student.enrollment_id,
             studentClass: student.student_class
@@ -1178,11 +1342,9 @@ const server = http.createServer(async (req, res) => {
 
       // Save student photo in database (Lean storage: uses Drive URL when available to preserve database quota)
       const drivePhotoUrl = preUploadedDriveUrl || (driveResult ? (driveResult.webViewLink || driveResult.fileUrl) : null);
-      const photoToSave = drivePhotoUrl 
-        ? drivePhotoUrl 
-        : ((highResPhoto && highResPhoto.startsWith("data:image/")) 
-            ? highResPhoto 
-            : ((photo && photo.startsWith("data:image/")) ? photo : ""));
+      const photoToSave = drivePhotoUrl
+        ? drivePhotoUrl
+        : (imgCheck ? imgCheck.dataUrl.slice(0, 350_000) : "");
       const cleanId = String(student.enrollment_id).trim().toUpperCase();
       const altId = cleanId.startsWith("OAV-") ? cleanId.replace(/^OAV-/, "") : `OAV-${cleanId}`;
       db.prepare("UPDATE students SET photo = ?, drive_photo_url = COALESCE(?, drive_photo_url) WHERE UPPER(TRIM(enrollment_id)) = ? OR UPPER(TRIM(enrollment_id)) = ?")
@@ -1201,8 +1363,12 @@ const server = http.createServer(async (req, res) => {
 
     // --- Student Parent Contact Save ---
     if (req.method === "POST" && url.pathname === "/api/student/parent-contact") {
+      if (!allow(req, "parent_contact", 20)) return send(res, 429, { error: "Too many requests. Please wait a minute." });
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to save Parent/Guardian mobile number." });
+      if (student.status !== "active" && student.status !== "verified") {
+        return send(res, 403, { error: "Account verification is required before updating parent contact." });
+      }
 
       const body = await readBody(req);
       const parentMobile = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
@@ -1251,9 +1417,11 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { authenticated: isAdmin(req, url) });
       }
       if (req.method === "POST" && url.pathname === "/api/admin/login") {
+        if (!allow(req, "admin_login", 10)) return send(res, 429, { error: "Too many login attempts. Please wait a minute." });
+        if (!ADMIN_TOKEN) return send(res, 503, { error: "ADMIN_TOKEN is not configured on this server." });
         const body = await readBody(req);
         const supplied = String(body.token || body.password || "").trim();
-        if (!ADMIN_TOKEN || !supplied || !safeCompareToken(supplied, ADMIN_TOKEN)) {
+        if (!supplied || !safeCompareToken(supplied, ADMIN_TOKEN)) {
           return send(res, 401, { error: "Invalid administrator password." });
         }
         const exp = Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SEC;
@@ -1362,14 +1530,14 @@ const server = http.createServer(async (req, res) => {
       // Admin Google Drive Configuration & Status
       if (req.method === "GET" && url.pathname === "/api/admin/drive-config") {
         const webhookUrl = process.env.GOOGLE_DRIVE_WEBHOOK_URL || localSetting("GOOGLE_DRIVE_WEBHOOK_URL") || "";
-        const secretKey = getSecretKey();
+        const hasSecret = Boolean(getSecretKey());
         const isConfigured = isGoogleDriveConfigured();
         return send(res, 200, {
           configured: isConfigured,
-          webhookUrl: webhookUrl ? `${webhookUrl.slice(0, 35)}...${webhookUrl.slice(-10)}` : "",
-          fullWebhookUrl: webhookUrl,
-          secretKey: secretKey,
-          securityMode: "Enforced (Secret Key + MIME Check + 5MB Limit)",
+          webhookConfigured: Boolean(webhookUrl),
+          secretConfigured: hasSecret,
+          webhookUrl: webhookUrl ? `${webhookUrl.slice(0, 35)}...${webhookUrl.slice(-8)}` : "",
+          securityMode: "Enforced (Server Env Secret Key + Magic Bytes + 5MB Limit)",
           method: webhookUrl ? "Google Apps Script Webhook" : (isConfigured ? "Service Account API" : "None")
         });
       }
@@ -1378,7 +1546,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const webhookUrl = clean(body.webhookUrl, 300).replace(/[\r\n\0]/g, "");
         const secretKey = clean(body.secretKey, 100).replace(/[\r\n\0]/g, "");
-        if (!webhookUrl || !webhookUrl.startsWith("https://script.google.com/")) {
+        if (!webhookUrl || !/^https:\/\/script\.google(usercontent)?\.com\//i.test(webhookUrl)) {
           return send(res, 400, { error: "Please enter a valid Google Apps Script Web App URL (starting with https://script.google.com/)." });
         }
 
@@ -1406,13 +1574,13 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, {
           success: true,
           configured: true,
-          secretKey: secretKey || getSecretKey(),
-          message: "Google Drive Webhook URL & Secret Key saved successfully."
+          secretConfigured: Boolean(secretKey || getSecretKey()),
+          message: "Google Drive Webhook URL saved successfully in local .env."
         });
       }
 
       // Admin Update Student Status
-      const matchStatus = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9-]+)\/status$/);
+      const matchStatus = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9_-]+)\/status$/);
       if (req.method === "POST" && matchStatus) {
         const enrollmentId = matchStatus[1];
         const body = await readBody(req);
@@ -1438,13 +1606,16 @@ const server = http.createServer(async (req, res) => {
 
       // Admin Attendance & Class Alerts Endpoints
       if (req.method === "GET" && url.pathname === "/api/admin/alerts") {
-        const summary = await runLocalIncompleteClassCheck({ dryRun: true, minAgeHours: 24 });
+        const hours = url.searchParams.has("hours")
+          ? Math.max(0, Math.min(720, Number(url.searchParams.get("hours")) || 24))
+          : 24;
+        const summary = await runLocalIncompleteClassCheck({ dryRun: true, minAgeHours: hours });
         return send(res, 200, summary);
       }
 
       if (req.method === "POST" && url.pathname === "/api/admin/alerts/run") {
         const body = await readBody(req);
-        const minAgeHours = body.minAgeHours !== undefined ? Number(body.minAgeHours) : 24;
+        const minAgeHours = body.minAgeHours !== undefined ? Math.max(0, Math.min(720, Number(body.minAgeHours) || 24)) : 24;
         const summary = await runLocalIncompleteClassCheck({ dryRun: false, minAgeHours });
         return send(res, 200, { success: true, ...summary });
       }
@@ -1499,19 +1670,18 @@ const server = http.createServer(async (req, res) => {
       // Admin Add New Lesson / Video Link / Live Stream
       if (req.method === "POST" && url.pathname === "/api/admin/lessons") {
         const body = await readBody(req);
-        const studentClass = clean(body.studentClass || body.student_class, 10);
+        const studentClass = normalizeGradeServer(body.studentClass || body.student_class);
         const subject = clean(body.subject, 60);
         const title = clean(body.title, 200);
         const rawVideoUrl = clean(body.videoUrl || body.video_url, 500);
         const lessonType = clean(body.lessonType || body.lesson_type, 20) === 'live' ? 'live' : 'video';
-        const duration = Number(body.durationMinutes || body.duration_minutes) || 20;
+        const duration = Math.min(360, Math.max(1, Math.trunc(Number(body.durationMinutes || body.duration_minutes) || 20)));
         const description = clean(body.description, 1000);
 
-        if (!studentClass || !subject || !title || !rawVideoUrl) {
-          return send(res, 400, { error: "Class, Subject, Title, and Video/Live URL are required." });
-        }
-
         const videoUrl = formatVideoUrl(rawVideoUrl);
+        if (!studentClass || !subject || !title || !videoUrl) {
+          return send(res, 400, { error: "Valid Class (VI-X), Subject, Title, and http(s) Video/Live URL are required." });
+        }
 
         // Find or fallback course
         const course = db.prepare("SELECT id FROM courses WHERE student_class = ? AND subject = ? LIMIT 1").get(studentClass, subject);
@@ -1554,14 +1724,18 @@ const server = http.createServer(async (req, res) => {
       // Admin Add New Study Note
       if (req.method === "POST" && url.pathname === "/api/admin/notes") {
         const body = await readBody(req);
-        const studentClass = clean(body.studentClass || body.student_class, 10);
+        const studentClass = normalizeGradeServer(body.studentClass || body.student_class);
         const subject = clean(body.subject, 60);
         const title = clean(body.title, 200);
-        const fileUrl = clean(body.fileUrl || body.file_url, 500);
+        const rawFileUrl = clean(body.fileUrl || body.file_url, 500);
+        const fileUrl = rawFileUrl ? safeExternalUrlServer(rawFileUrl) : "";
         const content = clean(body.content, 5000);
 
         if (!studentClass || !subject || !title) {
-          return send(res, 400, { error: "Class, Subject, and Note Title are required." });
+          return send(res, 400, { error: "Valid Class (VI-X), Subject, and Note Title are required." });
+        }
+        if (rawFileUrl && !fileUrl) {
+          return send(res, 400, { error: "Study note file link must be a valid http(s) URL." });
         }
 
         const result = db.prepare(`
@@ -1706,8 +1880,14 @@ const server = http.createServer(async (req, res) => {
       return send(res, 201, { success: true, enrollmentId: record.enrollmentId });
     }
 
-    // --- Admin Notification Dispatch Endpoint ---
+    // --- Admin Notification Dispatch Endpoint (Authenticated Only) ---
     if (req.method === "POST" && url.pathname === "/api/notify-admin") {
+      if (!allow(req, "notify_admin", 10)) return send(res, 429, { error: "Rate limit exceeded." });
+      const adminOk = isAdmin(req, url);
+      const stu = adminOk ? null : studentSession(req);
+      if (!adminOk && !stu) {
+        return send(res, 401, { error: "Authentication required. Portal alerts trigger automatically server-side." });
+      }
       const body = await readBody(req);
       if (body && (body.student || body.payment)) {
         sendAdminNotificationEmail({
@@ -1723,20 +1903,30 @@ const server = http.createServer(async (req, res) => {
 
     // --- Payment Submission ---
     if (req.method === "POST" && url.pathname === "/api/payments") {
+      if (!allow(req, "payments", 20)) return send(res, 429, { error: "Too many payment attempts. Please wait a minute." });
       const body = await readBody(req, 6_000_000); // Allow larger payload for screenshot
       const rawEnrollment = clean(body.enrollmentId, 40);
       const tx = clean(body.transactionId, 80);
       const paymentDate = clean(body.paymentDate, 10);
       const method = clean(body.paymentMethod, 15);
-      const screenshot = typeof body.paymentScreenshot === "string" && body.paymentScreenshot.startsWith("data:image/")
-        ? body.paymentScreenshot.slice(0, 500_000) // Max ~500KB base64
+      const rawScreenshot = typeof body.paymentScreenshot === "string" && body.paymentScreenshot.startsWith("data:image/")
+        ? body.paymentScreenshot
         : "";
 
       const student = getStudent(rawEnrollment);
       if (!student) return send(res, 404, { error: "Enrollment record not found. Please verify your Enrollment ID or enroll on the homepage." });
+      if (student.status === "active" || student.status === "verified") {
+        return send(res, 409, { error: "This student account is already active and verified." });
+      }
 
       // At least one of transaction ID or payment screenshot is required
       const hasTx = tx && tx.length >= 5;
+      let validImg = null;
+      if (rawScreenshot) {
+        validImg = validateImagePayloadServer(rawScreenshot, 5 * 1024 * 1024);
+        if (!validImg.valid) return send(res, 400, { error: validImg.error });
+      }
+      const screenshot = validImg ? validImg.dataUrl.slice(0, 500_000) : "";
       const hasScreenshot = screenshot.length > 0;
 
       if (!hasTx && !hasScreenshot) {
@@ -1847,7 +2037,12 @@ const server = http.createServer(async (req, res) => {
       if (!activeStudent && !adminOk) {
         return send(res, 401, { error: "Please log in with an active student account to access lessons." });
       }
-      const studentClass = clean(url.searchParams.get("class"), 10) || (student ? student.student_class : "VI");
+      const requestedClass = normalizeGradeServer(url.searchParams.get("class"));
+      const studentGrade = student ? normalizeGradeServer(student.student_class) : "";
+      if (activeStudent && !adminOk && requestedClass && studentGrade && requestedClass !== studentGrade) {
+        return send(res, 403, { error: `Access Denied: Your batch registration grants access only to Class ${studentGrade}.` });
+      }
+      const studentClass = (adminOk ? requestedClass : studentGrade) || "VI";
       
       let lessons;
       if (student) {
@@ -1879,7 +2074,12 @@ const server = http.createServer(async (req, res) => {
       if (!activeStudent && !adminOk) {
         return send(res, 401, { error: "Please log in with an active student account to access study notes." });
       }
-      const studentClass = clean(url.searchParams.get("class"), 10) || (student ? student.student_class : "VI");
+      const requestedClass = normalizeGradeServer(url.searchParams.get("class"));
+      const studentGrade = student ? normalizeGradeServer(student.student_class) : "";
+      if (activeStudent && !adminOk && requestedClass && studentGrade && requestedClass !== studentGrade) {
+        return send(res, 403, { error: `Access Denied: Your batch registration grants access only to Class ${studentGrade}.` });
+      }
+      const studentClass = (adminOk ? requestedClass : studentGrade) || "VI";
       const notes = db.prepare(`
         SELECT id, student_class, subject, title, file_url, content, created_at
         FROM study_notes
@@ -1919,11 +2119,18 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/progress") {
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to record your progress." });
+      if (student.status !== "active" && student.status !== "verified") {
+        return send(res, 403, { error: "Active enrollment required." });
+      }
 
       const body = await readBody(req);
       const lessonId = Number(body.lessonId);
       if (!Number.isInteger(lessonId) || lessonId < 1) {
         return send(res, 400, { error: "Invalid lesson ID provided." });
+      }
+      const ownedLesson = db.prepare("SELECT id FROM lessons WHERE id = ? AND student_class = ?").get(lessonId, student.student_class);
+      if (!ownedLesson) {
+        return send(res, 403, { error: "Lesson does not belong to your registered class." });
       }
 
       if (body.status === "viewed") {
@@ -1964,12 +2171,13 @@ const server = http.createServer(async (req, res) => {
     // --- Automated Missed/Incomplete Class Alert Cron Trigger ---
     if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/cron/check-class-alerts") {
       const auth = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
-      const cronSecret = process.env.CRON_SECRET || "";
-      if (!isAdmin(req, url) && (!cronSecret || !safeCompareToken(auth, cronSecret))) {
-        return send(res, 401, { error: "Unauthorized cron trigger." });
+      const cronSecret = String(process.env.CRON_SECRET || "").trim();
+      const cronAuth = Boolean(cronSecret && auth && safeCompareToken(auth, cronSecret));
+      if (!cronAuth && !(req.method === "POST" && isAdmin(req, url))) {
+        return send(res, 401, { error: "Unauthorized cron trigger. Use POST with Admin auth or Bearer CRON_SECRET." });
       }
       const dryRun = url.searchParams.get("dryRun") === "1";
-      const minAgeHours = url.searchParams.has("minAgeHours") ? Number(url.searchParams.get("minAgeHours")) : 24;
+      const minAgeHours = url.searchParams.has("minAgeHours") ? Math.max(0, Math.min(720, Number(url.searchParams.get("minAgeHours")) || 24)) : 24;
       const summary = await runLocalIncompleteClassCheck({ dryRun, minAgeHours });
       return send(res, 200, { success: true, ...summary });
     }
@@ -1977,22 +2185,23 @@ const server = http.createServer(async (req, res) => {
     // --- Submit Quiz Score ---
     if (req.method === "POST" && url.pathname === "/api/quiz") {
       const student = studentSession(req);
-      const body = await readBody(req);
-      const studentClass = clean(body.class, 10) || (student ? student.student_class : "VI");
-      const subject = clean(body.subject, 50) || "General";
-      const score = Number(body.score) || 0;
-      const total = Number(body.total) || 5;
-
-      if (student) {
-        db.prepare("INSERT INTO quiz_results (enrollment_id, student_class, subject, score, total) VALUES (?, ?, ?, ?, ?)")
-          .run(student.enrollment_id, studentClass, subject, score, total);
+      if (!student || (student.status !== "active" && student.status !== "verified")) {
+        return send(res, 401, { error: "Please log in with an active account to submit quiz scores." });
       }
+      const body = await readBody(req);
+      const studentClass = normalizeGradeServer(student.student_class) || "VI";
+      const subject = clean(body.subject, 50) || "General";
+      const total = Math.min(100, Math.max(1, Math.trunc(Number(body.total) || 5)));
+      const score = Math.min(total, Math.max(0, Math.trunc(Number(body.score) || 0)));
+
+      db.prepare("INSERT INTO quiz_results (enrollment_id, student_class, subject, score, total) VALUES (?, ?, ?, ?, ?)")
+        .run(student.enrollment_id, studentClass, subject, score, total);
 
       return send(res, 200, { success: true, score, total, percentage: Math.round((score / total) * 100) });
     }
 
     // --- Health Check ---
-    if (req.method === "GET" && url.pathname === "/health") {
+    if (req.method === "GET" && (url.pathname === "/health" || url.pathname === "/api/health")) {
       return send(res, 200, { status: "ok", time: new Date().toISOString() });
     }
 
@@ -2001,8 +2210,26 @@ const server = http.createServer(async (req, res) => {
       return send(res, 405, { error: "Method not allowed." });
     }
 
-    let requested = decodeURIComponent((url.pathname === "/" || url.pathname === "/index" || url.pathname === "/Index") ? "/index.html" : url.pathname);
-    requested = requested.replace(/^[/\\]+|[/\\]+$/g, "");
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent((url.pathname === "/" || url.pathname === "/index" || url.pathname === "/Index") ? "/index.html" : url.pathname);
+    } catch {
+      return send(res, 400, { error: "Malformed URL path encoding." });
+    }
+    let requested = decodedPath.replace(/^[/\\]+|[/\\]+$/g, "");
+    const lowerReq = requested.toLowerCase().replace(/\\/g, "/");
+    if (
+      lowerReq.split("/").some(seg => seg.startsWith(".")) ||
+      lowerReq.startsWith("api/") ||
+      lowerReq.startsWith("google-apps-script/") ||
+      lowerReq.startsWith("supabase/") ||
+      /\.(db|db-shm|db-wal|sql|env|log|bat|md|gs|ts)$/i.test(lowerReq) ||
+      lowerReq === "package.json" ||
+      lowerReq === "package-lock.json"
+    ) {
+      return send(res, 403, { error: "Access denied." });
+    }
+
     let filePath = path.resolve(FRONTEND_ROOT, requested);
 
     // If requested file doesn't exist directly, check with .html or case-insensitively
@@ -2013,8 +2240,8 @@ const server = http.createServer(async (req, res) => {
       } else {
         try {
           const files = fs.readdirSync(FRONTEND_ROOT);
-          const lowerReq = requested.toLowerCase();
-          const match = files.find(f => f.toLowerCase() === lowerReq || f.toLowerCase() === lowerReq + ".html");
+          const lowerReqName = requested.toLowerCase();
+          const match = files.find(f => f.toLowerCase() === lowerReqName || f.toLowerCase() === lowerReqName + ".html");
           if (match) {
             filePath = path.join(FRONTEND_ROOT, match);
             requested = match;
@@ -2032,12 +2259,17 @@ const server = http.createServer(async (req, res) => {
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
     const range = req.headers.range;
-    const contentType = mimeTypes[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+    const ext = path.extname(filePath).toLowerCase();
+    const contentType = mimeTypes[ext] || "application/octet-stream";
 
     if (range) {
       const parts = range.replace(/bytes=/, "").split("-");
       const start = parseInt(parts[0], 10);
       const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end >= fileSize || start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+        return res.end();
+      }
       const chunksize = (end - start) + 1;
       const file = fs.createReadStream(filePath, { start, end });
       res.writeHead(206, {
@@ -2049,16 +2281,23 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "HEAD") return res.end();
       file.pipe(res);
     } else {
+      const cacheHeader = [".html", ".js", ".css"].includes(ext)
+        ? "public, max-age=0, must-revalidate"
+        : "public, max-age=86400, must-revalidate";
       res.writeHead(200, {
         "Content-Length": fileSize,
         "Accept-Ranges": "bytes",
-        "Content-Type": contentType
+        "Content-Type": contentType,
+        "Cache-Control": cacheHeader
       });
       if (req.method === "HEAD") return res.end();
       fs.createReadStream(filePath).pipe(res);
     }
 
   } catch (error) {
+    if (error && (error.statusCode === 413 || error.statusCode === 400)) {
+      return send(res, error.statusCode, { error: error.message });
+    }
     if (String(error.message).includes("UNIQUE")) {
       return send(res, 409, { error: "This enrollment or transaction ID is already registered." });
     }

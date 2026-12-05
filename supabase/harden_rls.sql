@@ -1,51 +1,80 @@
 -- ============================================================================
--- OAV MANTRA - SUPABASE SECURITY HARDENING: LOCK DOWN ANONYMOUS TABLE ACCESS
--- RUN THIS ONLY AFTER:
---   1. Setting SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables
---      (alongside ADMIN_TOKEN, SMTP_USER, SMTP_PASS, OAV_DRIVE_SECRET_KEY)
---   2. Running add_drive_columns.sql in Supabase SQL Editor
---   3. Redeploying Vercel so /api/admin and serverless endpoints use service_role
+-- OAV MANTRA - MAXIMUM SUPABASE ROW-LEVEL SECURITY (RLS) HARDENING SCRIPT
+-- Project: bnlymzocydhmpuzmiwlz
 --
--- IMPORTANT: Note that frontend browser flows in supabase-client.js use anon key
--- directly ONLY when no server proxy intercepts them. Locking students/payments
--- for anon stops public PII dumps immediately. After running this script, all
--- admin reads/writes go securely through Vercel /api/admin using service_role.
+-- PREREQUISITE:
+-- Ensure SUPABASE_SERVICE_ROLE_KEY is configured in Vercel Environment Variables
+-- and Edge Function Secrets. All Vercel & Edge API routes use service_role
+-- (which bypasses RLS safely on the server), while anon/browser requests are
+-- denied from accessing ANY student PII, payments, progress, or paid lessons.
 -- ============================================================================
 
--- Remove permissive USING (TRUE) policies on sensitive student & payment tables
-DROP POLICY IF EXISTS "Public students policy" ON public.students;
-DROP POLICY IF EXISTS "Public payments policy" ON public.payments;
-DROP POLICY IF EXISTS "Public lesson progress policy" ON public.lesson_progress;
-DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
-DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
-DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
+-- 1. Enable RLS across all tables
+ALTER TABLE IF EXISTS public.students ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.courses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.lessons ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.lesson_progress ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.study_notes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.announcements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.quiz_results ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.class_alert_logs ENABLE ROW LEVEL SECURITY;
+
+-- 2. Drop all legacy permissive "Public ... policy" rules
+DROP POLICY IF EXISTS "Public student policy" ON public.students;
+DROP POLICY IF EXISTS "Public payment policy" ON public.payments;
 DROP POLICY IF EXISTS "Public courses policy" ON public.courses;
 DROP POLICY IF EXISTS "Public lessons policy" ON public.lessons;
+DROP POLICY IF EXISTS "Public progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public study notes policy" ON public.study_notes;
+DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
+DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
+DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
 
--- Public catalog / curriculum tables: READ-ONLY for anon (writes require service_role)
-CREATE POLICY "Read public announcements" ON public.announcements
-    FOR SELECT USING (is_active = TRUE);
+DROP POLICY IF EXISTS "Enable public enrollment insert" ON public.students;
+DROP POLICY IF EXISTS "Enable public payment submission" ON public.payments;
+DROP POLICY IF EXISTS "Public read published courses" ON public.courses;
+DROP POLICY IF EXISTS "Public read lessons" ON public.lessons;
+DROP POLICY IF EXISTS "Public read notes" ON public.study_notes;
+DROP POLICY IF EXISTS "Public read announcements" ON public.announcements;
 
-CREATE POLICY "Read published courses" ON public.courses
-    FOR SELECT USING (published = TRUE);
+-- 3. Default-DENY for anon & authenticated direct PostgREST access on PII & Paid Content:
+-- (No permissive policies are created on students, payments, lessons, study_notes,
+--  lesson_progress, quiz_results, or class_alert_logs. Only backend service_role accesses them.)
+REVOKE ALL ON public.students FROM anon, authenticated;
+REVOKE ALL ON public.payments FROM anon, authenticated;
+REVOKE ALL ON public.lessons FROM anon, authenticated;
+REVOKE ALL ON public.study_notes FROM anon, authenticated;
+REVOKE ALL ON public.lesson_progress FROM anon, authenticated;
+REVOKE ALL ON public.quiz_results FROM anon, authenticated;
+REVOKE ALL ON public.class_alert_logs FROM anon, authenticated;
 
-CREATE POLICY "Read lessons" ON public.lessons
-    FOR SELECT USING (TRUE);
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
-CREATE POLICY "Read study notes" ON public.study_notes
-    FOR SELECT USING (TRUE);
+-- 4. Public read-only access ONLY to non-sensitive catalog courses & active notices
+GRANT SELECT ON public.courses TO anon, authenticated;
+GRANT SELECT ON public.announcements TO anon, authenticated;
 
--- Sensitive tables (students, payments, lesson_progress, quiz_results):
--- No anon SELECT/UPDATE/DELETE policies -> only Supabase service_role (backend/Vercel)
--- can read or modify them once student auth/enroll/payment routes also move behind /api/*.
--- If frontend enrollment/login still uses direct Supabase REST with anon key, either:
---   (A) Proxy /api/enroll, /api/payments, /api/student/* through Vercel /api/*.js using service_role, OR
---   (B) Keep ONLY INSERT on students/payments temporarily until those routes are serverless.
--- Recommended for immediate zero-downtime protection against data scraping:
-DROP POLICY IF EXISTS "Allow enrollment insert only" ON public.students;
-DROP POLICY IF EXISTS "Allow payment insert only" ON public.payments;
-CREATE POLICY "Allow enrollment insert only" ON public.students
-    FOR INSERT WITH CHECK (status IN ('pending_payment', 'payment_review'));
-CREATE POLICY "Allow payment insert only" ON public.payments
-    FOR INSERT WITH CHECK (status = 'pending_verification');
+CREATE POLICY "Public read published courses"
+    ON public.courses FOR SELECT
+    USING (published = TRUE);
+
+CREATE POLICY "Public read active announcements"
+    ON public.announcements FOR SELECT
+    USING (is_active = TRUE);
+
+-- 5. Force RLS even for table owners where appropriate (service_role retains bypassrls)
+ALTER TABLE public.students FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.payments FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.lesson_progress FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.quiz_results FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.class_alert_logs FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.lessons FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.study_notes FORCE ROW LEVEL SECURITY;
+
+-- 6. Verification Check
+SELECT schemaname, tablename, policyname, cmd, permissive
+FROM pg_policies
+WHERE schemaname = 'public'
+ORDER BY tablename, policyname;

@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS students (
     city VARCHAR(100) NOT NULL,
     school VARCHAR(200),
     photo TEXT,
-    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended')),
+    drive_photo_url TEXT,
+    parent_mobile VARCHAR(20),
+    parent_name VARCHAR(120),
+    status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'verified', 'suspended', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -37,7 +40,9 @@ CREATE TABLE IF NOT EXISTS payments (
     id BIGSERIAL PRIMARY KEY,
     enrollment_id VARCHAR(50) NOT NULL REFERENCES students(enrollment_id) ON DELETE CASCADE,
     amount NUMERIC(10, 2) NOT NULL CHECK (amount > 0),
-    transaction_id VARCHAR(100) NOT NULL UNIQUE,
+    transaction_id VARCHAR(100) UNIQUE,
+    payment_screenshot TEXT,
+    drive_file_url TEXT,
     payment_date VARCHAR(50) NOT NULL,
     payment_method VARCHAR(30) NOT NULL CHECK (payment_method IN ('quickupi', 'qr', 'netbanking', 'card')),
     status VARCHAR(30) NOT NULL DEFAULT 'pending_verification' CHECK (status IN ('pending_verification', 'verified', 'rejected')),
@@ -92,12 +97,32 @@ CREATE INDEX IF NOT EXISTS idx_lessons_type ON lessons(lesson_type);
 CREATE TABLE IF NOT EXISTS lesson_progress (
     enrollment_id VARCHAR(50) NOT NULL REFERENCES students(enrollment_id) ON DELETE CASCADE,
     lesson_id BIGINT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-    completed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status VARCHAR(20) NOT NULL DEFAULT 'completed' CHECK (status IN ('viewed', 'completed')),
+    viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     watch_time_seconds INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(enrollment_id, lesson_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_lesson_progress_enrollment ON lesson_progress(enrollment_id);
+
+-- 5b. CLASS ALERT LOGS TABLE
+CREATE TABLE IF NOT EXISTS class_alert_logs (
+    id BIGSERIAL PRIMARY KEY,
+    enrollment_id VARCHAR(50) NOT NULL REFERENCES students(enrollment_id) ON DELETE CASCADE,
+    lesson_id BIGINT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    student_mobile VARCHAR(20),
+    parent_mobile VARCHAR(20),
+    alert_type VARCHAR(30) NOT NULL CHECK (alert_type IN ('not_viewed', 'incomplete')),
+    channel VARCHAR(30) NOT NULL DEFAULT 'multi',
+    delivery_status VARCHAR(30) NOT NULL DEFAULT 'sent',
+    provider_summary TEXT,
+    sent_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (enrollment_id, lesson_id, alert_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_alert_logs_enrollment ON class_alert_logs(enrollment_id);
+CREATE INDEX IF NOT EXISTS idx_class_alert_logs_sent_at ON class_alert_logs(sent_at DESC);
 
 -- ----------------------------------------------------------------------------
 -- 6. STUDY NOTES & PDF MATERIALS TABLE
@@ -137,8 +162,8 @@ CREATE TABLE IF NOT EXISTS quiz_results (
     student_class VARCHAR(10) NOT NULL CHECK (student_class IN ('VI', 'VII', 'VIII', 'IX', 'X')),
     subject VARCHAR(100) NOT NULL,
     score INTEGER NOT NULL,
-    total INTEGER NOT NULL,
-    percentage NUMERIC(5, 2) GENERATED ALWAYS AS (ROUND((score::NUMERIC / total::NUMERIC) * 100, 2)) STORED,
+    total INTEGER NOT NULL CHECK (total > 0),
+    percentage NUMERIC(5, 2) GENERATED ALWAYS AS (CASE WHEN total > 0 THEN ROUND((score::NUMERIC / total::NUMERIC) * 100, 2) ELSE 0 END) STORED,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

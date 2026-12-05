@@ -40,7 +40,7 @@ try {
     if (students.length > 0) {
         dump.push('-- Data for: students');
         students.forEach(s => {
-            dump.push(`INSERT INTO students (enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, status, created_at) VALUES (${escapePg(s.enrollment_id)}, ${escapePg(s.full_name)}, ${escapePg(s.mobile)}, ${escapePg(s.email)}, ${escapePg(s.student_class)}, ${escapePg(s.school_type)}, ${escapePg(s.city)}, ${escapePg(s.school)}, ${escapePg(s.photo)}, ${escapePg(s.status)}, ${escapePg(s.created_at)}) ON CONFLICT (enrollment_id) DO UPDATE SET status = EXCLUDED.status, full_name = EXCLUDED.full_name;`);
+            dump.push(`INSERT INTO students (enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, drive_photo_url, parent_mobile, parent_name, status, created_at) VALUES (${escapePg(s.enrollment_id)}, ${escapePg(s.full_name)}, ${escapePg(s.mobile)}, ${escapePg(s.email)}, ${escapePg(s.student_class)}, ${escapePg(s.school_type)}, ${escapePg(s.city)}, ${escapePg(s.school)}, ${escapePg(s.photo)}, ${escapePg(s.drive_photo_url || null)}, ${escapePg(s.parent_mobile || null)}, ${escapePg(s.parent_name || null)}, ${escapePg(s.status)}, ${escapePg(s.created_at)}) ON CONFLICT (enrollment_id) DO UPDATE SET status = EXCLUDED.status, full_name = EXCLUDED.full_name, parent_mobile = COALESCE(EXCLUDED.parent_mobile, students.parent_mobile), parent_name = COALESCE(EXCLUDED.parent_name, students.parent_name);`);
         });
         dump.push('');
     }
@@ -54,7 +54,9 @@ try {
     if (payments.length > 0) {
         dump.push('-- Data for: payments');
         payments.forEach(p => {
-            dump.push(`INSERT INTO payments (enrollment_id, amount, transaction_id, payment_date, payment_method, status, created_at) VALUES (${escapePg(p.enrollment_id)}, ${escapePg(p.amount)}, ${escapePg(p.transaction_id)}, ${escapePg(p.payment_date)}, ${escapePg(p.payment_method)}, ${escapePg(p.status)}, ${escapePg(p.created_at)}) ON CONFLICT (transaction_id) DO NOTHING;`);
+            const safeTxn = p.transaction_id ? escapePg(p.transaction_id) : 'NULL';
+            const conflictClause = p.transaction_id ? 'ON CONFLICT (transaction_id) DO NOTHING' : 'ON CONFLICT DO NOTHING';
+            dump.push(`INSERT INTO payments (enrollment_id, amount, transaction_id, payment_screenshot, drive_file_url, payment_date, payment_method, status, created_at) VALUES (${escapePg(p.enrollment_id)}, ${escapePg(p.amount)}, ${safeTxn}, ${escapePg(p.payment_screenshot || null)}, ${escapePg(p.drive_file_url || null)}, ${escapePg(p.payment_date)}, ${escapePg(p.payment_method)}, ${escapePg(p.status)}, ${escapePg(p.created_at)}) ${conflictClause};`);
         });
         dump.push('');
     }
@@ -104,6 +106,34 @@ try {
     console.warn('Announcements export warning:', e.message);
 }
 
+// 6. Lesson Progress
+try {
+    const prog = db.prepare('SELECT * FROM lesson_progress').all();
+    if (prog.length > 0) {
+        dump.push('-- Data for: lesson_progress');
+        prog.forEach(lp => {
+            dump.push(`INSERT INTO lesson_progress (enrollment_id, lesson_id, status, viewed_at, completed_at) VALUES (${escapePg(lp.enrollment_id)}, ${lp.lesson_id}, ${escapePg(lp.status || 'completed')}, ${escapePg(lp.viewed_at || lp.completed_at || null)}, ${escapePg(lp.completed_at || null)}) ON CONFLICT (enrollment_id, lesson_id) DO NOTHING;`);
+        });
+        dump.push('');
+    }
+} catch (e) {
+    console.warn('Lesson progress export warning:', e.message);
+}
+
+// 7. Quiz Results (only positive total)
+try {
+    const quizzes = db.prepare('SELECT * FROM quiz_results WHERE total > 0').all();
+    if (quizzes.length > 0) {
+        dump.push('-- Data for: quiz_results');
+        quizzes.forEach(q => {
+            dump.push(`INSERT INTO quiz_results (id, enrollment_id, student_class, subject, score, total, created_at) VALUES (${q.id}, ${escapePg(q.enrollment_id)}, ${escapePg(q.student_class)}, ${escapePg(q.subject)}, ${q.score}, ${q.total}, ${escapePg(q.created_at)}) ON CONFLICT (id) DO NOTHING;`);
+        });
+        dump.push('');
+    }
+} catch (e) {
+    console.warn('Quiz results export warning:', e.message);
+}
+
 // Reset Sequences to match max IDs
 dump.push('-- Synchronize Serial Sequences');
 dump.push("SELECT setval(pg_get_serial_sequence('students', 'id'), COALESCE(MAX(id), 1)) FROM students;");
@@ -111,6 +141,7 @@ dump.push("SELECT setval(pg_get_serial_sequence('payments', 'id'), COALESCE(MAX(
 dump.push("SELECT setval(pg_get_serial_sequence('courses', 'id'), COALESCE(MAX(id), 1)) FROM courses;");
 dump.push("SELECT setval(pg_get_serial_sequence('lessons', 'id'), COALESCE(MAX(id), 1)) FROM lessons;");
 dump.push("SELECT setval(pg_get_serial_sequence('announcements', 'id'), COALESCE(MAX(id), 1)) FROM announcements;");
+dump.push("SELECT setval(pg_get_serial_sequence('quiz_results', 'id'), COALESCE(MAX(id), 1)) FROM quiz_results;");
 dump.push('');
 dump.push('COMMIT;');
 

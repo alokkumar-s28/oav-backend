@@ -24,17 +24,19 @@ if (fs.existsSync(envPath)) {
 }
 
 const connectionString = process.env.DATABASE_URL || '';
+const sslEnabled = process.env.PGSSL === 'true' || (connectionString && !connectionString.includes('localhost') && process.env.PGSSL !== 'false');
+const rejectUnauthorized = process.env.PGSSL_REJECT_UNAUTHORIZED === 'true';
 
 const poolConfig = connectionString ? {
     connectionString,
-    ssl: connectionString.includes('localhost') ? false : { rejectUnauthorized: false }
+    ssl: sslEnabled ? { rejectUnauthorized } : false
 } : {
     host: process.env.PGHOST || 'localhost',
     port: Number(process.env.PGPORT || 5432),
     user: process.env.PGUSER || 'postgres',
-    password: process.env.PGPASSWORD || 'postgres',
+    password: process.env.PGPASSWORD || '',
     database: process.env.PGDATABASE || 'oav_mantra',
-    ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false
+    ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized } : false
 };
 
 const pool = new Pool(poolConfig);

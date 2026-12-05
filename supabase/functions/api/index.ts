@@ -1,36 +1,104 @@
 // ============================================================================
-// OAV MANTRA - SUPABASE EDGE FUNCTION BACKEND API
+// OAV MANTRA - HARDENED SUPABASE EDGE FUNCTION BACKEND API
 // Framework: Deno / TypeScript (Supabase Edge Runtime)
-// Project: bnlymzocydhmpuzmiwlz (https://bnlymzocydhmpuzmiwlz.supabase.co)
-// Frontend: https://oavmantra.vercel.app
 // ============================================================================
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.8";
 
-const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+const ADMIN_COOKIE_NAME = "oav_admin_session";
+const STUDENT_COOKIE_NAME = "oav_student_session";
+const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60;
+const STUDENT_SESSION_TTL_SEC = 7 * 24 * 60 * 60;
+
+const LEGACY_ROLL_MAP: Record<string, string> = {
+  "OAV-615491-TO96": "01",
+  "OAV-699191-TSUP": "02",
+  "OAV-512545-LJ7A": "03",
+  "OAV-218090-U740": "04",
+  "OAV-374592-88KA": "05",
+  "OAV-104940-GD46": "06",
+  "OAV-243298-UH9P": "07",
+  "OAV-171129-PS3Q": "08",
+  "OAV-421505-OUVS": "09",
+  "OAV-727490-S3SJ": "10",
+  "OAV-783213-TZTQ": "11",
+  "OAV-726311-2C0R": "12",
+  "OAV-905222-6JKY": "13",
+  "OAV-056313-4OWX": "14",
+  "OAV-212980-GDFK": "15",
+  "OAV-420919-ZQPI": "16",
+  "OAV-234552-HH0C": "17",
+  "OAV-090507-K0AM": "18",
+  "OAV-934626-MYFU": "19",
+  "OAV-702404-ZD73": "20",
+  "OAV-820657-4HAP": "21",
+  "OAV-397651-KLLU": "22",
+  "OAV-404602-4JBQ": "23",
+  "OAV-434496-6TBM": "24",
+  "OAV-301029-DI5B": "25",
+  "OAV-559111-PN6D": "26",
+  "OAV-274684-R8T6": "27",
+  "OAV-835588-XHML": "28",
+  "OAV-416435-FFTX": "29",
+  "OAV-413472-U76T": "30",
+  "OAV-588563-GPKI": "31",
+  "OAV-223455-QT71": "32",
 };
 
 const supabaseUrl = Deno.env.get("SUPABASE_URL") || "https://bnlymzocydhmpuzmiwlz.supabase.co";
-const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_ANON_KEY") || "sb_publishable_K9N6nBr03U4ZgtX1cFdERQ_1uppv6uO";
-const DEFAULT_DRIVE_WEBHOOK = "https://script.google.com/macros/s/AKfycbyi9sbhUiJSupYRo-KfXC5XDOwbO3Jt9rEQ2baq53K6c5wtYoDwCPs8OpXmJ88gwTuVKQ/exec";
-const ADMIN_COOKIE_NAME = "oav_admin_session";
-const SESSION_TTL_SEC = 12 * 60 * 60;
+const supabaseKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_ANON_KEY") || "").trim();
+const supabase = createClient(supabaseUrl, supabaseKey || "missing-key");
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+function getAllowedCorsHeaders(req: Request): Record<string, string> {
+  const origin = req.headers.get("origin") || "";
+  const extra = (Deno.env.get("ALLOWED_ORIGINS") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const allowed = [
+    "https://oavmantra.vercel.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    ...extra,
+  ];
+  const headers: Record<string, string> = {
+    "Vary": "Origin",
+    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Cache-Control": "no-store, no-cache, must-revalidate, private",
+  };
+  if (origin && allowed.includes(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+    headers["Access-Control-Allow-Credentials"] = "true";
+  }
+  return headers;
+}
 
-function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+function jsonResponse(req: Request, data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json",
-      ...corsHeaders,
+      ...getAllowedCorsHeaders(req),
       ...extraHeaders,
     },
   });
+}
+
+async function readJsonSafe(req: Request): Promise<Record<string, any> | null> {
+  try {
+    const text = await req.text();
+    if (!text.trim()) return {};
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return null;
+  }
+}
+
+function clean(val: unknown, maxLen = 200): string {
+  return String(val ?? "").replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
 
 function normalizeIndianMobile(raw: unknown): string {
@@ -38,30 +106,45 @@ function normalizeIndianMobile(raw: unknown): string {
   return /^[6-9]\d{9}$/.test(digits) ? digits : "";
 }
 
+function normalizeGrade(raw: unknown): string {
+  const s = String(raw || "").trim().toUpperCase().replace(/^CLASS\s*/i, "");
+  const map: Record<string, string> = { "6": "VI", "7": "VII", "8": "VIII", "9": "IX", "10": "X", "VI": "VI", "VII": "VII", "VIII": "VIII", "IX": "IX", "X": "X" };
+  return map[s] || "";
+}
+
+function normalizeEnrollmentId(raw: unknown): string {
+  const val = String(raw || "").trim().toUpperCase();
+  return /^[A-Z0-9-]{3,50}$/.test(val) ? val : "";
+}
+
 function generateEnrollmentId(): string {
-  const num = Math.floor(100000 + Math.random() * 900000);
+  const num = crypto.getRandomValues(new Uint32Array(1))[0] % 900000 + 100000;
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const rnd = crypto.getRandomValues(new Uint8Array(4));
   let suffix = "";
-  for (let i = 0; i < 4; i++) {
-    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
+  for (let i = 0; i < 4; i++) suffix += chars.charAt(rnd[i] % chars.length);
   return `OAV-${num}-${suffix}`;
 }
 
 function assignRollNumbers(students: any[]): any[] {
   const asc = [...students].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
-  const used = new Set<number>();
-  const idToRoll: Record<string, number> = {};
+  const used = new Set<number>(Object.values(LEGACY_ROLL_MAP).map(Number));
+  const idToRoll: Record<string, string> = {};
   for (const s of asc) {
-    const rawId = Number(s.id || 0);
-    let candidate = rawId > 0 && rawId <= 32 ? rawId + 32 : (rawId || 1);
+    const rawId = String(s.enrollment_id || "").trim().toUpperCase();
+    if (LEGACY_ROLL_MAP[rawId]) {
+      idToRoll[rawId] = LEGACY_ROLL_MAP[rawId];
+      continue;
+    }
+    const rawNum = Number(s.id || 0);
+    let candidate = rawNum > 0 && rawNum <= 32 ? rawNum + 32 : (rawNum || 1);
     while (used.has(candidate)) candidate++;
     used.add(candidate);
-    idToRoll[String(s.enrollment_id)] = candidate;
+    idToRoll[rawId] = String(candidate).padStart(2, "0");
   }
   return students.map((s) => ({
     ...s,
-    roll_no: idToRoll[String(s.enrollment_id)] ?? null,
+    roll_no: idToRoll[String(s.enrollment_id || "").trim().toUpperCase()] ?? null,
   }));
 }
 
@@ -77,7 +160,7 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function signAdminSession(secret: string, exp: string): Promise<string> {
+async function hmacHex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -85,7 +168,7 @@ async function signAdminSession(secret: string, exp: string): Promise<string> {
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`admin:${exp}`));
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
   return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -94,12 +177,27 @@ function parseCookies(req: Request): Record<string, string> {
   const raw = req.headers.get("cookie") || "";
   for (const part of raw.split(";")) {
     const idx = part.indexOf("=");
-    if (idx > 0) out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k) {
+        try {
+          out[k] = decodeURIComponent(v);
+        } catch {
+          out[k] = v;
+        }
+      }
+    }
   }
   return out;
 }
 
+function getStudentSessionSecret(): string {
+  return (Deno.env.get("STUDENT_SESSION_SECRET") || Deno.env.get("ADMIN_TOKEN") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
+}
+
 async function isAdminAuthorized(req: Request, validToken: string): Promise<boolean> {
+  if (!validToken) return false;
   const authHeader = req.headers.get("Authorization") || "";
   const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
   if (bearer && timingSafeEqualStr(bearer, validToken)) return true;
@@ -110,13 +208,85 @@ async function isAdminAuthorized(req: Request, validToken: string): Promise<bool
   const [expStr, sig] = cookieVal.split(".");
   const exp = Number(expStr);
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
-  const expectedSig = await signAdminSession(validToken, expStr);
-  return timingSafeEqualStr(sig, expectedSig);
+  const expectedSig = await hmacHex(validToken, `admin:${expStr}`);
+  return Boolean(sig && timingSafeEqualStr(sig, expectedSig));
+}
+
+async function resolveStudentSession(req: Request): Promise<any | null> {
+  const secret = getStudentSessionSecret();
+  if (!secret) return null;
+  const cookies = parseCookies(req);
+  const raw = cookies[STUDENT_COOKIE_NAME];
+  if (!raw) return null;
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  const [expStr, rawId, nonce, sig] = parts;
+  const exp = Number(expStr);
+  const cleanId = normalizeEnrollmentId(rawId);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000) || !cleanId || !nonce || !sig) return null;
+  const expected = await hmacHex(secret, `student:${expStr}:${cleanId}:${nonce}`);
+  if (!timingSafeEqualStr(sig, expected)) return null;
+
+  const { data: student } = await supabase.from("students").select("*").eq("enrollment_id", cleanId).single();
+  if (!student) return null;
+  const { data: allStudents } = await supabase.from("students").select("id, enrollment_id").order("id", { ascending: true });
+  const withRoll = assignRollNumbers(allStudents || [student]).find((s) => s.enrollment_id === student.enrollment_id);
+  return { ...student, roll_no: withRoll?.roll_no ?? null };
+}
+
+function validateImageDataUrl(rawUrl: string): { valid: boolean; error?: string; mimeType?: string; ext?: string; dataUrl?: string } {
+  const match = String(rawUrl || "").trim().match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) return { valid: false, error: "Unsupported image format. Only JPEG, PNG, and WebP images are permitted." };
+  const decl = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+  const b64 = match[2].replace(/\s+/g, "");
+  if (b64.length > 7_000_000) return { valid: false, error: "Image exceeds 5 MB upload limit." };
+  try {
+    const binStr = atob(b64.slice(0, 64));
+    const b0 = binStr.charCodeAt(0), b1 = binStr.charCodeAt(1), b2 = binStr.charCodeAt(2), b3 = binStr.charCodeAt(3);
+    const isJpeg = b0 === 0xff && b1 === 0xd8 && b2 === 0xff;
+    const isPng = b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47;
+    const isWebp = binStr.startsWith("RIFF") && binStr.slice(8, 12) === "WEBP";
+    if ((decl === "jpeg" && !isJpeg) || (decl === "png" && !isPng) || (decl === "webp" && !isWebp)) {
+      return { valid: false, error: "Image binary signature does not match declared file format." };
+    }
+  } catch {
+    return { valid: false, error: "Invalid base64 image payload." };
+  }
+  return { valid: true, mimeType: `image/${decl}`, ext: decl === "jpeg" ? "jpg" : decl, dataUrl: `data:image/${decl};base64,${b64}` };
+}
+
+function safeExternalHttpUrl(rawUrl: string): string {
+  const str = String(rawUrl || "").trim();
+  if (!str) return "";
+  try {
+    const u = new URL(str);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    const h = u.hostname.toLowerCase();
+    if (h === "localhost" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
+function safeDriveUrl(rawUrl: unknown): string {
+  const str = String(rawUrl || "").trim();
+  if (!str) return "";
+  try {
+    const u = new URL(str);
+    if (u.protocol !== "https:") return "";
+    const h = u.hostname.toLowerCase();
+    if (h === "drive.google.com" || h.endsWith(".googleusercontent.com")) return u.href;
+    return "";
+  } catch {
+    return "";
+  }
 }
 
 async function insertWithSchemaFallback(table: string, payload: Record<string, unknown>) {
   const copy = { ...payload };
   for (let attempt = 0; attempt < 4; attempt++) {
+    if (Object.keys(copy).length === 0) return { data: null, error: { message: "No valid columns remaining for insert." } };
     const res = await supabase.from(table).insert([copy]).select();
     if (!res.error) return res;
     const msg = String(res.error.message || "");
@@ -128,12 +298,13 @@ async function insertWithSchemaFallback(table: string, payload: Record<string, u
     }
     return res;
   }
-  return await supabase.from(table).insert([copy]).select();
+  return { data: null, error: { message: "Insert failed after schema retries." } };
 }
 
 async function updateWithSchemaFallback(table: string, patch: Record<string, unknown>, colName: string, colVal: string) {
   const copy = { ...patch };
   for (let attempt = 0; attempt < 4; attempt++) {
+    if (Object.keys(copy).length === 0) return { data: null, error: { message: "No valid columns remaining for update." } };
     const res = await supabase.from(table).update(copy).eq(colName, colVal).select();
     if (!res.error) return res;
     const msg = String(res.error.message || "");
@@ -145,12 +316,15 @@ async function updateWithSchemaFallback(table: string, patch: Record<string, unk
     }
     return res;
   }
-  return await supabase.from(table).update(copy).eq(colName, colVal).select();
+  return { data: null, error: { message: "Update failed after schema retries." } };
 }
 
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
+    return new Response(null, { status: 204, headers: getAllowedCorsHeaders(req) });
+  }
+  if (!supabaseKey) {
+    return jsonResponse(req, { error: "Server Supabase key is not configured." }, 503);
   }
 
   const url = new URL(req.url);
@@ -160,130 +334,146 @@ serve(async (req: Request) => {
 
   try {
     // Health check
-    if (pathname === "/" || pathname === "/health") {
-      return jsonResponse({
+    if ((pathname === "/" || pathname === "/health") && method === "GET") {
+      return jsonResponse(req, {
         status: "online",
-        engine: "Supabase Edge Function (Deno Runtime)",
-        project: "bnlymzocydhmpuzmiwlz",
+        engine: "OAV Mantra Edge Security Gateway",
         timestamp: new Date().toISOString(),
       });
     }
 
+    // Public Aggregate Stats (zero PII)
+    if (pathname === "/stats" && method === "GET") {
+      const { data: rows } = await supabase.from("students").select("city");
+      const districts = new Set<string>();
+      for (const r of (rows || [])) {
+        const c = clean(r.city, 80);
+        if (c) districts.add(c.split(",")[0].trim());
+      }
+      return jsonResponse(req, {
+        totalStudents: (rows || []).length,
+        districtCount: districts.size,
+        districts: Array.from(districts),
+      });
+    }
+
+    // GET /announcements
+    if (pathname === "/announcements" && method === "GET") {
+      const { data, error } = await supabase
+        .from("announcements")
+        .select("id, title, message, type, created_at")
+        .eq("is_active", true)
+        .order("created_at", { ascending: false })
+        .limit(10);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { announcements: data || [] }, 200);
+    }
+
     // POST /enroll
     if (pathname === "/enroll" && method === "POST") {
-      const body = await req.json();
-      const enrollment_id = String(body.enrollmentId || body.enrollment_id || generateEnrollmentId()).trim();
-      const mobile = String(body.mobile || "").replace(/\D/g, "").slice(-10);
-      const email = String(body.email || "").trim().toLowerCase();
-      const full_name = String(body.name || body.fullName || body.full_name || "").trim();
-      const student_class = String(body.class || body.studentClass || body.student_class || "VI").trim().toUpperCase();
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
 
-      if (full_name.length < 2) {
-        return jsonResponse({ error: "Please enter a valid student full name." }, 400);
-      }
-      if (!/^\d{10}$/.test(mobile)) {
-        return jsonResponse({ error: "Please enter a valid 10-digit mobile number." }, 400);
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return jsonResponse({ error: "Please enter a valid email address." }, 400);
-      }
-      if (!["VI", "VII", "VIII", "IX", "X"].includes(student_class)) {
-        return jsonResponse({ error: "Please select a valid class (VI to X)." }, 400);
-      }
+      const mobile = normalizeIndianMobile(body.mobile);
+      const email = clean(body.email, 120).toLowerCase();
+      const full_name = clean(body.name || body.fullName || body.full_name, 80);
+      const student_class = normalizeGrade(body.class || body.studentClass || body.student_class || "VI");
+      const city = clean(body.city, 100);
+      const school = clean(body.school, 160);
 
-      const { data: existingByMobile } = await supabase
-        .from("students")
-        .select("*")
-        .eq("mobile", mobile)
-        .limit(5);
+      if (!/^[A-Za-z .'-]{2,80}$/.test(full_name)) return jsonResponse(req, { error: "Please enter a valid student full name." }, 400);
+      if (!mobile) return jsonResponse(req, { error: "Please enter a valid 10-digit Indian mobile number." }, 400);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse(req, { error: "Please enter a valid email address." }, 400);
+      if (!student_class) return jsonResponse(req, { error: "Please select a valid class (VI to X)." }, 400);
+      if (!city) return jsonResponse(req, { error: "Please select a valid district or city." }, 400);
 
-      const { data: existingByEmail } = await supabase
-        .from("students")
-        .select("*")
-        .eq("email", email)
-        .limit(5);
+      const [{ data: byMob }, { data: byMail }] = await Promise.all([
+        supabase.from("students").select("enrollment_id, status").eq("mobile", mobile).limit(5),
+        supabase.from("students").select("enrollment_id, status").eq("email", email).limit(5),
+      ]);
 
-      const matches = [...(existingByMobile || []), ...(existingByEmail || [])];
-      const activeMatch = matches.find((s) => s.status === "active" || s.status === "verified");
-      if (activeMatch) {
-        return jsonResponse({
-          error: "An active student account is already registered with this mobile number or email. Please log in directly.",
-        }, 409);
+      const matches = [...(byMob || []), ...(byMail || [])];
+      if (matches.find((s) => s.status === "active" || s.status === "verified")) {
+        return jsonResponse(req, { error: "An active student account is already registered with this mobile number or email. Please log in directly." }, 409);
       }
 
       const pendingMatch = matches.find((s) => s.status === "pending_payment" || s.status === "payment_review");
       if (pendingMatch) {
-        return jsonResponse({
-          success: true,
-          reused: true,
-          enrollmentId: pendingMatch.enrollment_id,
-          student: pendingMatch,
-        }, 200);
+        return jsonResponse(req, { success: true, reused: true, enrollmentId: pendingMatch.enrollment_id }, 200);
       }
 
+      const enrollment_id = normalizeEnrollmentId(body.enrollmentId || body.enrollment_id) || generateEnrollmentId();
       const payload = {
         enrollment_id,
         full_name,
         mobile,
         email,
         student_class,
-        school_type: String(body.schoolType || body.school_type || "OAV").trim(),
-        city: String(body.city || "").trim(),
-        school: String(body.school || "").trim(),
+        school_type: clean(body.schoolType || body.school_type || "OAV", 40) || "OAV",
+        city,
+        school: school || "General School",
         status: "pending_payment",
       };
-      const { data, error } = await insertWithSchemaFallback("students", payload);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ success: true, enrollmentId: enrollment_id, student: Array.isArray(data) ? data[0] : data }, 201);
+      const { error } = await insertWithSchemaFallback("students", payload);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true, enrollmentId: enrollment_id }, 201);
     }
 
     // POST /payments
     if ((pathname === "/payments" || pathname === "/payment") && method === "POST") {
-      const body = await req.json();
-      const rawTx = String(body.transactionId || body.transaction_id || "").trim();
-      const rawScreenshot = typeof body.paymentScreenshot === "string"
-        ? body.paymentScreenshot
-        : (typeof body.payment_screenshot === "string" ? body.payment_screenshot : "");
-      const preUploadedDriveUrl = typeof body.driveFileUrl === "string" && body.driveFileUrl.startsWith("https://")
-        ? body.driveFileUrl.trim()
-        : "";
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+
+      const enrollment_id = normalizeEnrollmentId(body.enrollmentId || body.enrollment_id);
+      if (!enrollment_id) return jsonResponse(req, { error: "A valid Enrollment ID is required." }, 400);
+
+      const { data: stRow } = await supabase.from("students").select("enrollment_id, full_name, student_class, status").eq("enrollment_id", enrollment_id).single();
+      if (!stRow) return jsonResponse(req, { error: "Enrollment ID not found." }, 404);
+      if (stRow.status === "active" || stRow.status === "verified") {
+        return jsonResponse(req, { error: "This account is already verified and active." }, 409);
+      }
+
+      const rawTx = clean(body.transactionId || body.transaction_id, 80);
+      const rawScreenshot = typeof body.paymentScreenshot === "string" ? body.paymentScreenshot : (typeof body.payment_screenshot === "string" ? body.payment_screenshot : "");
+      const preUploadedDriveUrl = safeDriveUrl(body.driveFileUrl);
       const hasTx = rawTx.length >= 5;
-      const hasScreenshot = rawScreenshot.startsWith("data:image/") || rawScreenshot.length > 50 || Boolean(preUploadedDriveUrl);
+      const hasRawImg = rawScreenshot.startsWith("data:image/");
 
-      if (!hasTx && !hasScreenshot) {
-        return jsonResponse({ error: "Payment proof required: Please enter a Transaction ID OR upload a screenshot." }, 400);
+      if (!hasTx && !hasRawImg && !preUploadedDriveUrl) {
+        return jsonResponse(req, { error: "Payment proof required: Transaction ID or valid image screenshot." }, 400);
       }
 
-      const enrollment_id = String(body.enrollmentId || body.enrollment_id || "").trim();
-      if (!enrollment_id) {
-        return jsonResponse({ error: "Enrollment ID is required." }, 400);
+      let validImg: ReturnType<typeof validateImageDataUrl> | null = null;
+      if (hasRawImg) {
+        validImg = validateImageDataUrl(rawScreenshot);
+        if (!validImg.valid) return jsonResponse(req, { error: validImg.error }, 400);
       }
+
       const txnToSave = hasTx ? rawTx : `PROOF-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
       let driveFileUrl = preUploadedDriveUrl;
-      const driveWebhookUrl = Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || DEFAULT_DRIVE_WEBHOOK;
-      const driveSecretKey = Deno.env.get("OAV_DRIVE_SECRET_KEY") || "oav_mantra_vault_secure_2026_9971";
-      if (!driveFileUrl && driveWebhookUrl && rawScreenshot.startsWith("data:image/")) {
+      const driveWebhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
+      const driveSecretKey = (Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim();
+
+      if (!driveFileUrl && driveWebhookUrl && driveSecretKey && validImg?.dataUrl) {
         try {
           const driveRes = await fetch(driveWebhookUrl, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({
               secretKey: driveSecretKey,
               action: "upload_payment",
               folderType: "payments",
-              base64Data: rawScreenshot,
-              studentName: body.studentName || body.full_name || enrollment_id,
+              base64Data: validImg.dataUrl,
+              studentName: stRow.full_name || enrollment_id,
               enrollmentId: enrollment_id,
               transactionId: txnToSave,
               amount: 500,
-              paymentDate: String(body.paymentDate || body.payment_date || new Date().toISOString().slice(0, 10)),
+              paymentDate: clean(body.paymentDate || body.payment_date, 30) || new Date().toISOString().slice(0, 10),
             }),
           });
           const driveJson = await driveRes.json().catch(() => ({}));
-          if (driveJson && (driveJson.webViewLink || driveJson.fileUrl)) {
-            driveFileUrl = driveJson.webViewLink || driveJson.fileUrl;
-          }
+          const candUrl = safeDriveUrl(driveJson.webViewLink || driveJson.fileUrl);
+          if (candUrl) driveFileUrl = candUrl;
         } catch (driveErr: any) {
           console.warn("[Drive Webhook] Payment upload error:", driveErr.message);
         }
@@ -291,362 +481,344 @@ serve(async (req: Request) => {
 
       const payload: Record<string, unknown> = {
         enrollment_id,
-        amount: Number(body.amount) || 500,
+        amount: 500,
         transaction_id: txnToSave,
-        payment_date: String(body.paymentDate || body.payment_date || new Date().toISOString().slice(0, 10)),
-        payment_method: String(body.paymentMethod || body.payment_method || "quickupi").trim(),
+        payment_date: clean(body.paymentDate || body.payment_date, 30) || new Date().toISOString().slice(0, 10),
+        payment_method: ["quickupi", "qr", "netbanking", "card"].includes(String(body.paymentMethod || body.payment_method || "quickupi"))
+          ? String(body.paymentMethod || body.payment_method || "quickupi")
+          : "quickupi",
         status: "pending_verification",
       };
 
       if (driveFileUrl) {
         payload.drive_file_url = driveFileUrl;
         payload.payment_screenshot = driveFileUrl;
-      } else if (hasScreenshot) {
-        payload.payment_screenshot = rawScreenshot;
+      } else if (validImg?.dataUrl) {
+        payload.payment_screenshot = validImg.dataUrl.slice(0, 450_000);
       }
 
       const { error: payErr } = await insertWithSchemaFallback("payments", payload);
-      if (payErr) return jsonResponse({ error: payErr.message }, 400);
+      if (payErr) return jsonResponse(req, { error: payErr.message }, 400);
       await supabase.from("students").update({ status: "payment_review" }).eq("enrollment_id", enrollment_id);
-      return jsonResponse({
-        success: true,
-        message: "Payment recorded successfully.",
-        driveUploaded: Boolean(driveFileUrl),
-        driveFileUrl: driveFileUrl || null,
-      }, 200);
+      return jsonResponse(req, { success: true, driveUploaded: Boolean(driveFileUrl), driveFileUrl: driveFileUrl || null }, 200);
     }
 
-    // POST /student/photo
-    if ((pathname === "/student/photo" || pathname === "/photo") && method === "POST") {
-      const body = await req.json();
-      const enrollment_id = String(body.enrollmentId || body.enrollment_id || "").trim();
-      const photo = body.photo || body.highResPhoto || "";
-      const preUploadedDriveUrl = typeof body.driveFileUrl === "string" && body.driveFileUrl.startsWith("https://")
-        ? body.driveFileUrl.trim()
-        : "";
-
-      if (!enrollment_id || (!photo && !preUploadedDriveUrl)) {
-        return jsonResponse({ error: "Enrollment ID and Photo are required." }, 400);
-      }
-
-      let drivePhotoUrl = preUploadedDriveUrl;
-      const driveWebhookUrl = Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || DEFAULT_DRIVE_WEBHOOK;
-      const driveSecretKey = Deno.env.get("OAV_DRIVE_SECRET_KEY") || "oav_mantra_vault_secure_2026_9971";
-      if (!drivePhotoUrl && driveWebhookUrl && typeof photo === "string" && photo.startsWith("data:image/")) {
-        try {
-          const driveRes = await fetch(driveWebhookUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              secretKey: driveSecretKey,
-              action: "upload_photo",
-              folderType: "photos",
-              base64Data: photo,
-              studentName: body.studentName || enrollment_id,
-              enrollmentId: enrollment_id,
-              studentClass: body.studentClass || body.class || "VI",
-            }),
-          });
-          const driveJson = await driveRes.json().catch(() => ({}));
-          if (driveJson && (driveJson.webViewLink || driveJson.fileUrl)) {
-            drivePhotoUrl = driveJson.webViewLink || driveJson.fileUrl;
-          }
-        } catch (driveErr: any) {
-          console.warn("[Drive Webhook] Photo upload error:", driveErr.message);
-        }
-      }
-
-      const updatePayload: Record<string, unknown> = {};
-      if (drivePhotoUrl) {
-        updatePayload.drive_photo_url = drivePhotoUrl;
-        updatePayload.photo = drivePhotoUrl;
-      } else {
-        updatePayload.photo = photo;
-      }
-
-      const { data, error } = await updateWithSchemaFallback("students", updatePayload, "enrollment_id", enrollment_id);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      const updated = Array.isArray(data) ? data[0] : data;
-      return jsonResponse({
-        success: true,
-        photo: updatePayload.photo,
-        driveUploaded: Boolean(drivePhotoUrl),
-        drivePhotoUrl: drivePhotoUrl || null,
-        student: updated,
-      }, 200);
-    }
-
-    // POST /student/login with security gates
+    // POST /student/login
     if ((pathname === "/student/login" || pathname === "/login") && method === "POST") {
-      const body = await req.json();
-      const rawId = String(body.enrollmentId || body.enrollment_id || "").trim().toUpperCase();
-      const strippedId = rawId.replace(/^OAV-/i, "");
-      const prefixedId = `OAV-${strippedId}`;
-      const cleanMobile = String(body.mobile || "").replace(/\D/g, "").slice(-10);
+      const secret = getStudentSessionSecret();
+      if (!secret) return jsonResponse(req, { error: "Session signing secret not configured." }, 503);
 
-      if (!rawId || !/^\d{10}$/.test(cleanMobile)) {
-        return jsonResponse({ error: "Please enter a valid Enrollment ID and 10-digit Mobile number." }, 400);
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+
+      const rawId = normalizeEnrollmentId(body.enrollmentId || body.enrollment_id);
+      const cleanMobile = normalizeIndianMobile(body.mobile);
+      if (!rawId || !cleanMobile) {
+        return jsonResponse(req, { error: "Please enter a valid Enrollment ID and 10-digit Indian mobile number." }, 400);
       }
 
+      const strippedId = rawId.replace(/^OAV-/, "");
       const { data, error } = await supabase
         .from("students")
         .select("*")
-        .in("enrollment_id", [rawId, prefixedId, strippedId])
+        .in("enrollment_id", [rawId, `OAV-${strippedId}`, strippedId])
         .eq("mobile", cleanMobile);
 
-      if (error) return jsonResponse({ error: error.message }, 400);
-      if (!data || data.length === 0) {
-        return jsonResponse({ error: "Invalid Enrollment ID or Registered Mobile number." }, 401);
-      }
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      if (!data || data.length === 0) return jsonResponse(req, { error: "Invalid Enrollment ID or Registered Mobile number." }, 401);
       const student = data[0];
 
       if (student.status === "payment_review" || student.status === "pending_verification") {
-        return jsonResponse({
-          code: "PAYMENT_UNDER_REVIEW",
-          status: student.status,
-          error: "⏳ Verification Pending: Your payment has been received and is currently under review by our admin team.",
-        }, 403);
+        return jsonResponse(req, { code: "PAYMENT_UNDER_REVIEW", status: student.status, error: "Verification Pending: Your payment is under review." }, 403);
       }
       if (student.status === "pending_payment") {
-        return jsonResponse({
-          code: "PAYMENT_REQUIRED",
-          status: "pending_payment",
-          error: "💳 Payment Required: Please complete your ₹500 enrollment fee payment and submit your transaction ID on the homepage.",
-        }, 403);
+        return jsonResponse(req, { code: "PAYMENT_REQUIRED", status: "pending_payment", error: "Payment Required: Please submit payment proof on the homepage." }, 403);
       }
       if (student.status === "rejected") {
-        return jsonResponse({
-          code: "PAYMENT_REJECTED",
-          status: "rejected",
-          error: "❌ Payment Rejected: Your payment claim could not be verified by the admin team. Please contact helpline at +91 89175 31123.",
-        }, 403);
+        return jsonResponse(req, { code: "PAYMENT_REJECTED", status: "rejected", error: "Payment Rejected. Contact helpline +91 89175 31123." }, 403);
       }
-      if (student.status === "suspended") {
-        return jsonResponse({
-          code: "ACCOUNT_SUSPENDED",
-          status: "suspended",
-          error: "⛔ Account Suspended: Your access has been paused by the administrator. Please contact helpline at +91 89175 31123.",
-        }, 403);
+      if (student.status !== "active" && student.status !== "verified") {
+        return jsonResponse(req, { code: "ACCOUNT_SUSPENDED", status: student.status, error: "Account Suspended. Contact helpline +91 89175 31123." }, 403);
       }
 
-      return jsonResponse({ success: true, student, redirect: "dashboard.html" }, 200);
+      const exp = String(Math.floor(Date.now() / 1000) + STUDENT_SESSION_TTL_SEC);
+      const nonceBytes = crypto.getRandomValues(new Uint8Array(8));
+      const nonce = Array.from(nonceBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const sig = await hmacHex(secret, `student:${exp}:${student.enrollment_id}:${nonce}`);
+      const cookieVal = `${STUDENT_COOKIE_NAME}=${encodeURIComponent(`${exp}.${student.enrollment_id}.${nonce}.${sig}`)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${STUDENT_SESSION_TTL_SEC}; Secure`;
+
+      return jsonResponse(req, { success: true, student, redirect: "dashboard.html" }, 200, { "Set-Cookie": cookieVal });
     }
 
-    // GET /dashboard or GET /student/me
-    if ((pathname === "/dashboard" || pathname === "/student/me") && method === "GET") {
-      const enrollmentId = url.searchParams.get("enrollment_id") || url.searchParams.get("enrollmentId");
-      if (!enrollmentId) return jsonResponse({ authenticated: false, error: "Enrollment ID required" }, 400);
-      const { data: student, error } = await supabase.from("students").select("*").eq("enrollment_id", enrollmentId).single();
-      if (error || !student) return jsonResponse({ authenticated: false, error: "Student not found" }, 404);
+    // POST /student/logout
+    if (pathname === "/student/logout" && method === "POST") {
+      return jsonResponse(req, { success: true }, 200, {
+        "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+      });
+    }
 
-      const { data: allStudents } = await supabase.from("students").select("id, enrollment_id").order("id", { ascending: true });
-      const withRoll = assignRollNumbers(allStudents || [student]).find((s) => s.enrollment_id === student.enrollment_id);
-      const enrichedStudent = { ...student, roll_no: withRoll?.roll_no ?? null };
-
+    // Authenticated Student Routes: /student/me, /dashboard, /student/photo, /student/parent-contact
+    if (pathname === "/student/me" || pathname === "/dashboard" || pathname === "/student/photo" || pathname === "/photo" || pathname === "/student/parent-contact") {
+      const student = await resolveStudentSession(req);
+      if (!student) return jsonResponse(req, { authenticated: false, error: "Please log in to continue." }, 401);
       const isActive = student.status === "active" || student.status === "verified";
-      if (pathname === "/student/me") {
-        return jsonResponse({ authenticated: isActive, student: enrichedStudent }, isActive ? 200 : 403);
+      if (!isActive) {
+        return jsonResponse(req, { authenticated: false, status: student.status, error: "Account verification required." }, 403, {
+          "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+        });
       }
 
-      const [pRes, cRes] = await Promise.all([
-        supabase.from("payments").select("*").eq("enrollment_id", enrollmentId).order("id", { ascending: false }),
-        isActive
-          ? supabase.from("courses").select("*").eq("published", true).eq("student_class", student.student_class)
-          : Promise.resolve({ data: [] }),
-      ]);
+      if (pathname === "/student/me" && method === "GET") {
+        return jsonResponse(req, { authenticated: true, student }, 200);
+      }
 
-      return jsonResponse({
-        authenticated: isActive,
-        student: enrichedStudent,
-        courses: cRes.data || [],
-        payments: pRes.data || [],
-      }, 200);
+      if (pathname === "/dashboard" && method === "GET") {
+        const [pRes, cRes] = await Promise.all([
+          supabase.from("payments").select("id, amount, transaction_id, payment_date, payment_method, status, drive_file_url").eq("enrollment_id", student.enrollment_id).order("id", { ascending: false }),
+          supabase.from("courses").select("id, title, subject, student_class, description").eq("published", true).eq("student_class", student.student_class),
+        ]);
+        return jsonResponse(req, { authenticated: true, student, courses: cRes.data || [], payments: pRes.data || [] }, 200);
+      }
+
+      if ((pathname === "/student/photo" || pathname === "/photo") && method === "POST") {
+        const body = await readJsonSafe(req);
+        if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+        const photo = body.highResPhoto || body.photo || "";
+        const preUploadedDriveUrl = safeDriveUrl(body.driveFileUrl);
+        if (!photo && !preUploadedDriveUrl) return jsonResponse(req, { error: "A valid image photo is required." }, 400);
+
+        let validImg: ReturnType<typeof validateImageDataUrl> | null = null;
+        if (photo) {
+          validImg = validateImageDataUrl(String(photo));
+          if (!validImg.valid) return jsonResponse(req, { error: validImg.error }, 400);
+        }
+
+        let drivePhotoUrl = preUploadedDriveUrl;
+        const driveWebhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
+        const driveSecretKey = (Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim();
+        if (!drivePhotoUrl && driveWebhookUrl && driveSecretKey && validImg?.dataUrl) {
+          try {
+            const driveRes = await fetch(driveWebhookUrl, {
+              method: "POST",
+              headers: { "Content-Type": "text/plain;charset=utf-8" },
+              body: JSON.stringify({
+                secretKey: driveSecretKey,
+                action: "upload_photo",
+                folderType: "photos",
+                base64Data: validImg.dataUrl,
+                studentName: student.full_name,
+                enrollmentId: student.enrollment_id,
+                studentClass: student.student_class || "VI",
+              }),
+            });
+            const driveJson = await driveRes.json().catch(() => ({}));
+            const cand = safeDriveUrl(driveJson.webViewLink || driveJson.fileUrl);
+            if (cand) drivePhotoUrl = cand;
+          } catch (driveErr: any) {
+            console.warn("[Drive Webhook] Photo upload error:", driveErr.message);
+          }
+        }
+
+        const updatePayload: Record<string, unknown> = drivePhotoUrl
+          ? { drive_photo_url: drivePhotoUrl, photo: drivePhotoUrl }
+          : { photo: validImg?.dataUrl?.slice(0, 350_000) || "" };
+
+        const { data, error } = await updateWithSchemaFallback("students", updatePayload, "enrollment_id", student.enrollment_id);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        const updated = Array.isArray(data) ? data[0] : data;
+        return jsonResponse(req, { success: true, photo: updatePayload.photo, driveUploaded: Boolean(drivePhotoUrl), driveFileUrl: drivePhotoUrl || null, student: updated }, 200);
+      }
+
+      if (pathname === "/student/parent-contact" && method === "POST") {
+        const body = await readJsonSafe(req);
+        if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+        const parMob = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
+        const parentName = clean(body.parentName || body.parent_name, 120);
+        const regMob = normalizeIndianMobile(student.mobile);
+        if (!parMob) return jsonResponse(req, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number." }, 400);
+        if (regMob && parMob === regMob) return jsonResponse(req, { error: "Parent/Guardian number must differ from your registered mobile." }, 400);
+
+        const patch: Record<string, unknown> = { parent_mobile: parMob };
+        if (parentName) patch.parent_name = parentName;
+        const { error } = await updateWithSchemaFallback("students", patch, "enrollment_id", student.enrollment_id);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        return jsonResponse(req, { success: true, parent_mobile: parMob, parent_name: parentName || null }, 200);
+      }
     }
 
-    // POST /student/parent-contact
-    if (pathname === "/student/parent-contact" && method === "POST") {
-      const body = await req.json();
-      const rawId = String(body.enrollmentId || body.enrollment_id || "").trim().toUpperCase();
-      const stuMob = normalizeIndianMobile(body.studentMobile || body.mobile || body.registeredMobile);
-      const parMob = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
-      const parentName = String(body.parentName || body.parent_name || "").trim().slice(0, 120);
+    const validAdminToken = (Deno.env.get("ADMIN_TOKEN") || "").trim();
 
-      if (!rawId) return jsonResponse({ error: "Enrollment ID is required." }, 400);
-      if (!parMob) return jsonResponse({ error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number." }, 400);
-
-      const stripped = rawId.replace(/^OAV-/i, "");
-      const { data: sList } = await supabase
-        .from("students")
-        .select("*")
-        .in("enrollment_id", [rawId, `OAV-${stripped}`, stripped]);
-
-      const student = sList && sList[0];
-      if (!student) return jsonResponse({ error: "Student profile not found." }, 404);
-      const regMob = normalizeIndianMobile(student.mobile);
-      if (!stuMob || (regMob && stuMob !== regMob)) {
-        return jsonResponse({ error: "Student mobile verification failed." }, 403);
-      }
-      if (parMob === regMob) {
-        return jsonResponse({ error: "Parent/Guardian mobile number must be different from your own registered mobile number." }, 400);
-      }
-
-      const patch: Record<string, unknown> = { parent_mobile: parMob };
-      if (parentName) patch.parent_name = parentName;
-      const { data, error } = await updateWithSchemaFallback("students", patch, "enrollment_id", student.enrollment_id);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      const updated = Array.isArray(data) ? data[0] : data;
-      return jsonResponse({ success: true, parent_mobile: parMob, parent_name: parentName || updated?.parent_name || "", student: { ...updated, parent_mobile: parMob } }, 200);
-    }
-
-    // GET /lessons
+    // GET /lessons (Active student -> own class only, or Verified Admin)
     if (pathname === "/lessons" && method === "GET") {
-      const studentClass = url.searchParams.get("class") || "VI";
+      const adminOk = await isAdminAuthorized(req, validAdminToken);
+      const student = adminOk ? null : await resolveStudentSession(req);
+      if (!adminOk && (!student || (student.status !== "active" && student.status !== "verified"))) {
+        return jsonResponse(req, { error: "Please log in with an active account to view lessons." }, 401);
+      }
+      const reqClass = normalizeGrade(url.searchParams.get("class"));
+      const stuClass = student ? normalizeGrade(student.student_class) : "";
+      if (student && reqClass && stuClass && reqClass !== stuClass) {
+        return jsonResponse(req, { error: `Access Denied: Enrolled only in Class ${stuClass}.` }, 403);
+      }
+      const targetClass = (adminOk ? reqClass : stuClass) || "VI";
       const { data, error } = await supabase
         .from("lessons")
         .select("*")
-        .eq("student_class", studentClass.toUpperCase())
+        .eq("student_class", targetClass)
         .order("position", { ascending: true })
         .order("id", { ascending: true });
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse(data || [], 200);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { lessons: data || [], studentClass: targetClass }, 200);
     }
 
-    // GET /notes
+    // GET /notes (Active student -> own class only, or Verified Admin)
     if (pathname === "/notes" && method === "GET") {
-      const studentClass = url.searchParams.get("class") || "VI";
+      const adminOk = await isAdminAuthorized(req, validAdminToken);
+      const student = adminOk ? null : await resolveStudentSession(req);
+      if (!adminOk && (!student || (student.status !== "active" && student.status !== "verified"))) {
+        return jsonResponse(req, { error: "Please log in with an active account to view study notes." }, 401);
+      }
+      const reqClass = normalizeGrade(url.searchParams.get("class"));
+      const stuClass = student ? normalizeGrade(student.student_class) : "";
+      if (student && reqClass && stuClass && reqClass !== stuClass) {
+        return jsonResponse(req, { error: `Access Denied: Enrolled only in Class ${stuClass}.` }, 403);
+      }
+      const targetClass = (adminOk ? reqClass : stuClass) || "VI";
       const { data, error } = await supabase
         .from("study_notes")
         .select("*")
-        .eq("student_class", studentClass.toUpperCase())
+        .eq("student_class", targetClass)
         .order("id", { ascending: false });
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse(data || [], 200);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { notes: data || [], studentClass: targetClass }, 200);
     }
 
-    // GET /announcements
-    if (pathname === "/announcements" && method === "GET") {
-      const { data, error } = await supabase
-        .from("announcements")
-        .select("*")
-        .eq("is_active", true)
-        .order("created_at", { ascending: false });
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ announcements: data || [] }, 200);
-    }
-
-    // GET /progress & POST /progress
+    // GET & POST /progress (Authenticated Student Only)
     if (pathname === "/progress") {
+      const student = await resolveStudentSession(req);
+      if (!student || (student.status !== "active" && student.status !== "verified")) {
+        return jsonResponse(req, { error: "Please log in to view or update lesson progress." }, 401);
+      }
+
       if (method === "GET") {
-        const enrollmentId = url.searchParams.get("enrollment_id") || url.searchParams.get("enrollmentId");
-        if (!enrollmentId) return jsonResponse({ completed_lesson_ids: [], viewed_lesson_ids: [], quiz_results: [] }, 200);
-        const [lpRes, qrRes] = await Promise.all([
-          supabase.from("lesson_progress").select("lesson_id, status, completed_at").eq("enrollment_id", enrollmentId),
-          supabase.from("quiz_results").select("id, subject, score, total, created_at").eq("enrollment_id", enrollmentId).order("id", { ascending: false }),
+        const [{ data: lessons }, { data: lpRows }, { data: qrRows }] = await Promise.all([
+          supabase.from("lessons").select("id").eq("student_class", student.student_class),
+          supabase.from("lesson_progress").select("lesson_id, status, completed_at").eq("enrollment_id", student.enrollment_id),
+          supabase.from("quiz_results").select("id, subject, score, total, created_at").eq("enrollment_id", student.enrollment_id).order("id", { ascending: false }),
         ]);
-        const rows = lpRes.data || [];
-        return jsonResponse({
-          completed_lesson_ids: rows.filter((r: any) => r.status === "completed" || (r.status !== "viewed" && r.completed_at) || !("status" in r)).map((r: any) => r.lesson_id),
+        const validIds = new Set((lessons || []).map((l: any) => Number(l.id)));
+        const rows = (lpRows || []).filter((r: any) => validIds.has(Number(r.lesson_id)));
+        const completedIds = rows.filter((r: any) => r.status === "completed" || (r.status !== "viewed" && r.completed_at) || !("status" in r)).map((r: any) => r.lesson_id);
+        return jsonResponse(req, {
+          completed_lesson_ids: completedIds,
           viewed_lesson_ids: rows.map((r: any) => r.lesson_id),
-          quiz_results: qrRes.data || [],
+          quiz_results: qrRows || [],
+          totalLessons: (lessons || []).length,
+          completedLessons: completedIds.length,
         }, 200);
       }
 
       if (method === "POST") {
-        const body = await req.json();
-        const enrollment_id = body.enrollmentId || body.enrollment_id;
+        const body = await readJsonSafe(req);
+        if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
         const lesson_id = Number(body.lessonId || body.lesson_id);
-        if (enrollment_id && lesson_id) {
-          if (body.status === "viewed") {
-            const { data: existing } = await supabase
-              .from("lesson_progress")
-              .select("lesson_id, status, completed_at")
-              .eq("enrollment_id", enrollment_id)
-              .eq("lesson_id", lesson_id)
-              .maybeSingle();
-            if (!existing || (existing.status !== "completed" && !existing.completed_at)) {
-              await supabase.from("lesson_progress").upsert({
-                enrollment_id,
-                lesson_id,
-                status: "viewed",
-                viewed_at: new Date().toISOString(),
-                completed_at: null,
-              });
-            }
-          } else if (body.completed === false) {
-            await supabase
-              .from("lesson_progress")
-              .delete()
-              .eq("enrollment_id", enrollment_id)
-              .eq("lesson_id", lesson_id);
-          } else {
-            const nowIso = new Date().toISOString();
+        if (!Number.isInteger(lesson_id) || lesson_id < 1) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
+
+        const { data: lessonOk } = await supabase.from("lessons").select("id").eq("id", lesson_id).eq("student_class", student.student_class).maybeSingle();
+        if (!lessonOk) return jsonResponse(req, { error: "Lesson not found in your registered batch." }, 403);
+
+        if (body.status === "viewed") {
+          const { data: existing } = await supabase
+            .from("lesson_progress")
+            .select("lesson_id, status, completed_at")
+            .eq("enrollment_id", student.enrollment_id)
+            .eq("lesson_id", lesson_id)
+            .maybeSingle();
+          if (!existing || (existing.status !== "completed" && !existing.completed_at)) {
             await supabase.from("lesson_progress").upsert({
-              enrollment_id,
+              enrollment_id: student.enrollment_id,
               lesson_id,
-              status: "completed",
-              viewed_at: nowIso,
-              completed_at: nowIso,
+              status: "viewed",
+              viewed_at: new Date().toISOString(),
+              completed_at: null,
             });
           }
+        } else if (body.completed === false) {
+          await supabase.from("lesson_progress").delete().eq("enrollment_id", student.enrollment_id).eq("lesson_id", lesson_id);
+        } else {
+          const nowIso = new Date().toISOString();
+          await supabase.from("lesson_progress").upsert({
+            enrollment_id: student.enrollment_id,
+            lesson_id,
+            status: "completed",
+            viewed_at: nowIso,
+            completed_at: nowIso,
+          });
         }
-        return jsonResponse({ success: true }, 200);
+        return jsonResponse(req, { success: true }, 200);
       }
     }
 
-    // POST /quiz
+    // POST /quiz (Authenticated Student Only)
     if (pathname === "/quiz" && method === "POST") {
-      const body = await req.json();
-      const enrollment_id = body.enrollmentId || body.enrollment_id;
-      const student_class = String(body.class || body.studentClass || "VI").trim().toUpperCase();
-      const subject = String(body.subject || "Comprehensive").trim();
-      const score = Number(body.score) || 0;
-      const total = Math.max(1, Number(body.total) || 5);
-      if (enrollment_id) {
-        await supabase.from("quiz_results").insert([{ enrollment_id, student_class, subject, score, total }]);
+      const student = await resolveStudentSession(req);
+      if (!student || (student.status !== "active" && student.status !== "verified")) {
+        return jsonResponse(req, { error: "Please log in to submit quiz scores." }, 401);
       }
-      return jsonResponse({ success: true, score, total, percentage: Math.round((score / total) * 100) }, 200);
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+      const total = Math.min(100, Math.max(1, Math.trunc(Number(body.total) || 5)));
+      const score = Math.min(total, Math.max(0, Math.trunc(Number(body.score) || 0)));
+      const { error } = await supabase.from("quiz_results").insert([{
+        enrollment_id: student.enrollment_id,
+        student_class: student.student_class || "VI",
+        subject: clean(body.subject || "Comprehensive", 60),
+        score,
+        total,
+      }]);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true, score, total, percentage: Math.round((score / total) * 100) }, 200);
     }
 
-    const validAdminToken = Deno.env.get("ADMIN_TOKEN") || "oav-mantra.2026";
-
-    // Public admin session endpoints
+    // =========================================================================
+    // ADMIN PORTAL ENDPOINTS (Fail-Closed unless ADMIN_TOKEN Secret Set)
+    // =========================================================================
     if (pathname === "/admin/session" && method === "GET") {
       const ok = await isAdminAuthorized(req, validAdminToken);
-      return jsonResponse({ authenticated: ok }, 200);
+      return jsonResponse(req, { authenticated: ok, configured: Boolean(validAdminToken) }, 200);
     }
 
     if (pathname === "/admin/login" && method === "POST") {
-      const body = await req.json();
-      const supplied = String(body.token || body.password || "").trim();
-      if (!supplied || !timingSafeEqualStr(supplied, validAdminToken)) {
-        return jsonResponse({ error: "Invalid administrator password." }, 401);
+      if (!validAdminToken) {
+        return jsonResponse(req, { authenticated: false, error: "ADMIN_TOKEN secret is not configured in Edge Function." }, 503);
       }
-      const exp = String(Math.floor(Date.now() / 1000) + SESSION_TTL_SEC);
-      const sig = await signAdminSession(validAdminToken, exp);
-      return jsonResponse(
-        { success: true, authenticated: true },
-        200,
-        { "Set-Cookie": `${ADMIN_COOKIE_NAME}=${exp}.${sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_SEC}; Secure` },
-      );
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+      const authHeader = req.headers.get("Authorization") || "";
+      const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
+      const supplied = String(body.password || body.token || bearer || "").trim();
+      if (!supplied || !timingSafeEqualStr(supplied, validAdminToken)) {
+        return jsonResponse(req, { authenticated: false, error: "Incorrect administrator password." }, 401);
+      }
+      const exp = String(Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SEC);
+      const sig = await hmacHex(validAdminToken, `admin:${exp}`);
+      return jsonResponse(req, { success: true, authenticated: true }, 200, {
+        "Set-Cookie": `${ADMIN_COOKIE_NAME}=${exp}.${sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SEC}; Secure`,
+      });
     }
 
     if (pathname === "/admin/logout" && method === "POST") {
-      return jsonResponse(
-        { success: true },
-        200,
-        { "Set-Cookie": `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure` },
-      );
+      return jsonResponse(req, { success: true }, 200, {
+        "Set-Cookie": `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure`,
+      });
     }
 
-    // Validate Admin auth on all other /admin/* routes
     if (pathname.startsWith("/admin")) {
+      if (!validAdminToken) return jsonResponse(req, { error: "ADMIN_TOKEN not configured." }, 503);
       const ok = await isAdminAuthorized(req, validAdminToken);
-      if (!ok) {
-        return jsonResponse({ error: "Unauthorized admin access. Invalid password." }, 401);
-      }
+      if (!ok) return jsonResponse(req, { error: "Unauthorized admin access." }, 401);
     }
 
-    // GET /admin/overview
     if (pathname === "/admin/overview" && method === "GET") {
       const [sRes, pRes, lRes, nRes] = await Promise.all([
         supabase.from("students").select("status"),
@@ -656,47 +828,33 @@ serve(async (req: Request) => {
       ]);
       const students = sRes.data || [];
       const payments = pRes.data || [];
-      const lessons = lRes.data || [];
-      const notes = nRes.data || [];
-      return jsonResponse({
+      const verifiedRevenue = payments.filter((p: any) => p.status === "verified").reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
+      return jsonResponse(req, {
         totalStudents: students.length,
-        activeStudents: students.filter((s: any) => s.status === "active").length,
+        activeStudents: students.filter((s: any) => s.status === "active" || s.status === "verified").length,
         pendingPayments: payments.filter((p: any) => p.status === "pending_verification").length,
         paymentReview: students.filter((s: any) => s.status === "payment_review" || s.status === "pending_payment").length,
-        totalRevenue: payments.filter((p: any) => p.status === "verified").reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0),
-        verifiedRevenue: payments.filter((p: any) => p.status === "verified").reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0),
-        totalLessons: lessons.length,
-        totalNotes: notes.length,
+        totalRevenue: verifiedRevenue,
+        verifiedRevenue,
+        totalLessons: (lRes.data || []).length,
+        totalNotes: (nRes.data || []).length,
       }, 200);
     }
 
-    // GET /admin/payments
     if (pathname === "/admin/payments" && method === "GET") {
       const [pRes, sRes] = await Promise.all([
         supabase.from("payments").select("*").order("id", { ascending: false }),
         supabase.from("students").select("enrollment_id, full_name, mobile, student_class, school, city, photo, drive_photo_url"),
       ]);
-      const payments = pRes.data || [];
-      const students = sRes.data || [];
       const map: Record<string, any> = {};
-      students.forEach((s: any) => { map[s.enrollment_id] = s; });
-      const formatted = payments.map((p: any) => {
+      (sRes.data || []).forEach((s: any) => { map[s.enrollment_id] = s; });
+      const formatted = (pRes.data || []).map((p: any) => {
         const s = map[p.enrollment_id] || {};
-        return {
-          ...p,
-          full_name: s.full_name || "Enrolled Student",
-          mobile: s.mobile || "-",
-          student_class: s.student_class || "-",
-          school: s.school || "-",
-          city: s.city || "-",
-          photo: s.photo || null,
-          drive_photo_url: s.drive_photo_url || null,
-        };
+        return { ...p, full_name: s.full_name || "Enrolled Student", mobile: s.mobile || "-", student_class: s.student_class || "-", school: s.school || "-", city: s.city || "-", photo: s.photo || null, drive_photo_url: s.drive_photo_url || null };
       });
-      return jsonResponse({ payments: formatted }, 200);
+      return jsonResponse(req, { payments: formatted }, 200);
     }
 
-    // GET /admin/students
     if (pathname === "/admin/students" && method === "GET") {
       const [sRes, pRes] = await Promise.all([
         supabase.from("students").select("*").order("id", { ascending: false }),
@@ -706,173 +864,169 @@ serve(async (req: Request) => {
       const payments = pRes.data || [];
       const formatted = students.map((s: any) => {
         const p = payments.find((pay: any) => pay.enrollment_id === s.enrollment_id);
-        return {
-          ...s,
-          payment_status: p ? p.status : (s.status === "active" ? "verified" : "unpaid"),
-          transaction_id: p ? p.transaction_id : null,
-          amount: p ? p.amount : null,
-          payment_id: p ? p.id : null,
-        };
+        return { ...s, payment_status: p ? p.status : (s.status === "active" ? "verified" : "unpaid"), transaction_id: p ? p.transaction_id : null, amount: p ? p.amount : null, payment_id: p ? p.id : null };
       });
-      return jsonResponse({ students: formatted }, 200);
+      return jsonResponse(req, { students: formatted }, 200);
     }
 
-    // POST /admin/payments/:id/verify
-    if (pathname.match(/\/admin\/payments\/[^\/]+\/verify/) && method === "POST") {
-      const match = pathname.match(/\/admin\/payments\/([^\/]+)\/verify/);
-      const paymentId = match ? match[1] : "";
+    if (pathname.match(/^\/admin\/payments\/[^/]+\/verify$/) && method === "POST") {
+      const paymentId = Number(pathname.split("/")[3]);
+      if (!Number.isInteger(paymentId)) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
       const { data: pData } = await supabase.from("payments").select("*").eq("id", paymentId).single();
-      if (!pData) return jsonResponse({ error: "Payment record not found" }, 404);
+      if (!pData) return jsonResponse(req, { error: "Payment record not found" }, 404);
       await Promise.all([
         supabase.from("payments").update({ status: "verified", verified_at: new Date().toISOString() }).eq("id", paymentId),
         supabase.from("students").update({ status: "active" }).eq("enrollment_id", pData.enrollment_id),
       ]);
-      return jsonResponse({ success: true, emailSent: false, emailError: "Use Vercel /api/admin for SMTP student status emails." }, 200);
+      return jsonResponse(req, { success: true, studentNotified: false }, 200);
     }
 
-    // POST /admin/payments/:id/reject
-    if (pathname.match(/\/admin\/payments\/[^\/]+\/reject/) && method === "POST") {
-      const match = pathname.match(/\/admin\/payments\/([^\/]+)\/reject/);
-      const paymentId = match ? match[1] : "";
+    if (pathname.match(/^\/admin\/payments\/[^/]+\/reject$/) && method === "POST") {
+      const paymentId = Number(pathname.split("/")[3]);
+      if (!Number.isInteger(paymentId)) return jsonResponse(req, { error: "Invalid payment ID." }, 400);
       const { data: pData } = await supabase.from("payments").select("*").eq("id", paymentId).single();
-      if (!pData) return jsonResponse({ error: "Payment record not found" }, 404);
+      if (!pData) return jsonResponse(req, { error: "Payment record not found" }, 404);
       await supabase.from("payments").update({ status: "rejected" }).eq("id", paymentId);
       const stRes = await supabase.from("students").update({ status: "rejected" }).eq("enrollment_id", pData.enrollment_id);
-      if (stRes.error) {
-        await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", pData.enrollment_id);
-      }
-      return jsonResponse({ success: true, emailSent: false, emailError: "Use Vercel /api/admin for SMTP student status emails." }, 200);
+      if (stRes.error) await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", pData.enrollment_id);
+      return jsonResponse(req, { success: true, studentNotified: false }, 200);
     }
 
-    // POST /admin/students/:id/status
-    if (pathname.match(/\/admin\/students\/[^\/]+\/status/) && method === "POST") {
-      const match = pathname.match(/\/admin\/students\/([^\/]+)\/status/);
-      const enrollmentId = match ? decodeURIComponent(match[1]) : "";
-      const body = await req.json();
-      const status = String(body.status || "").trim();
+    if (pathname.match(/^\/admin\/students\/[^/]+\/status$/) && method === "POST") {
+      const enrollmentId = decodeURIComponent(pathname.split("/")[3] || "");
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+      const status = clean(body.status, 30);
       if (!["active", "pending_payment", "payment_review", "suspended", "rejected"].includes(status)) {
-        return jsonResponse({ error: "Invalid status value." }, 400);
+        return jsonResponse(req, { error: "Invalid status value." }, 400);
       }
       let { error } = await supabase.from("students").update({ status }).eq("enrollment_id", enrollmentId);
       if (error && status === "rejected") {
         const retry = await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", enrollmentId);
         error = retry.error;
       }
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ success: true }, 200);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true }, 200);
     }
 
-    // DELETE /admin/students/:id
     if (pathname.startsWith("/admin/students/") && method === "DELETE") {
-      const parts = pathname.split("/");
-      const idOrEnrollment = decodeURIComponent(parts[parts.length - 1]);
+      const idOrEnrollment = decodeURIComponent(pathname.split("/").pop() || "");
       let enrollmentId = idOrEnrollment;
-      if (!isNaN(Number(idOrEnrollment))) {
+      if (/^\d+$/.test(idOrEnrollment)) {
         const { data: s } = await supabase.from("students").select("enrollment_id").eq("id", idOrEnrollment).single();
         if (s) enrollmentId = s.enrollment_id;
       }
       await Promise.all([
+        supabase.from("class_alert_logs").delete().eq("enrollment_id", enrollmentId),
         supabase.from("payments").delete().eq("enrollment_id", enrollmentId),
         supabase.from("lesson_progress").delete().eq("enrollment_id", enrollmentId),
         supabase.from("quiz_results").delete().eq("enrollment_id", enrollmentId),
         supabase.from("students").delete().eq("enrollment_id", enrollmentId),
       ]);
-      return jsonResponse({ success: true }, 200);
+      return jsonResponse(req, { success: true }, 200);
     }
 
-    // GET & POST /admin/lessons
     if (pathname === "/admin/lessons") {
       if (method === "GET") {
         const { data, error } = await supabase.from("lessons").select("*").order("id", { ascending: false });
-        if (error) return jsonResponse({ error: error.message }, 400);
-        return jsonResponse({ lessons: data || [] }, 200);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        return jsonResponse(req, { lessons: data || [] }, 200);
       }
       if (method === "POST") {
-        const body = await req.json();
-        const payload = {
-          student_class: body.student_class || body.studentClass || "VI",
-          subject: body.subject || "General",
-          title: body.title,
-          video_url: body.video_url || body.videoUrl,
-          lesson_type: body.lesson_type || body.lessonType || "video",
-          description: body.description || "",
-        };
-        const { error } = await supabase.from("lessons").insert([payload]);
-        if (error) return jsonResponse({ error: error.message }, 400);
-        return jsonResponse({ success: true }, 201);
+        const body = await readJsonSafe(req);
+        if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+        const student_class = normalizeGrade(body.student_class || body.studentClass || "VI");
+        const title = clean(body.title, 200);
+        const video_url = safeExternalHttpUrl(String(body.video_url || body.videoUrl || ""));
+        if (!student_class || !title || !video_url) return jsonResponse(req, { error: "Valid class, title, and http(s) video link required." }, 400);
+        const { error } = await supabase.from("lessons").insert([{
+          student_class,
+          subject: clean(body.subject || "General", 80),
+          title,
+          video_url,
+          lesson_type: body.lesson_type === "live" || body.lessonType === "live" ? "live" : "video",
+          description: clean(body.description, 1500),
+        }]);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        return jsonResponse(req, { success: true }, 201);
       }
     }
 
-    // DELETE /admin/lessons/:id
     if (pathname.startsWith("/admin/lessons/") && method === "DELETE") {
-      const parts = pathname.split("/");
-      const id = parts[parts.length - 1];
+      const id = Number(pathname.split("/").pop());
+      if (!Number.isInteger(id)) return jsonResponse(req, { error: "Invalid lesson ID." }, 400);
+      await supabase.from("class_alert_logs").delete().eq("lesson_id", id);
       await supabase.from("lesson_progress").delete().eq("lesson_id", id);
       const { error } = await supabase.from("lessons").delete().eq("id", id);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ success: true }, 200);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true }, 200);
     }
 
-    // GET & POST /admin/notes
     if (pathname === "/admin/notes") {
       if (method === "GET") {
         const { data, error } = await supabase.from("study_notes").select("*").order("id", { ascending: false });
-        if (error) return jsonResponse({ error: error.message }, 400);
-        return jsonResponse({ notes: data || [] }, 200);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        return jsonResponse(req, { notes: data || [] }, 200);
       }
       if (method === "POST") {
-        const body = await req.json();
-        const payload = {
-          student_class: body.student_class || body.studentClass || "VI",
-          subject: body.subject || "General",
-          title: body.title,
-          file_url: body.file_url || body.fileUrl || "",
-          content: body.content || "",
-        };
-        const { error } = await supabase.from("study_notes").insert([payload]);
-        if (error) return jsonResponse({ error: error.message }, 400);
-        return jsonResponse({ success: true }, 201);
+        const body = await readJsonSafe(req);
+        if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+        const student_class = normalizeGrade(body.student_class || body.studentClass || "VI");
+        const title = clean(body.title, 200);
+        const rawFile = clean(body.file_url || body.fileUrl, 600);
+        const file_url = rawFile ? safeExternalHttpUrl(rawFile) : "";
+        if (!student_class || !title) return jsonResponse(req, { error: "Class and note title required." }, 400);
+        if (rawFile && !file_url) return jsonResponse(req, { error: "Invalid http(s) file link." }, 400);
+        const { error } = await supabase.from("study_notes").insert([{
+          student_class,
+          subject: clean(body.subject || "General", 80),
+          title,
+          file_url,
+          content: clean(body.content, 5000),
+        }]);
+        if (error) return jsonResponse(req, { error: error.message }, 400);
+        return jsonResponse(req, { success: true }, 201);
       }
     }
 
-    // DELETE /admin/notes/:id
     if (pathname.startsWith("/admin/notes/") && method === "DELETE") {
-      const parts = pathname.split("/");
-      const id = parts[parts.length - 1];
+      const id = Number(pathname.split("/").pop());
+      if (!Number.isInteger(id)) return jsonResponse(req, { error: "Invalid note ID." }, 400);
       const { error } = await supabase.from("study_notes").delete().eq("id", id);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ success: true }, 200);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true }, 200);
     }
 
-    // POST /admin/announcements
     if (pathname === "/admin/announcements" && method === "POST") {
-      const body = await req.json();
-      const payload = {
-        title: body.title,
-        message: body.message,
-        type: body.type || "general",
+      const body = await readJsonSafe(req);
+      if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
+      const title = clean(body.title, 180);
+      const message = clean(body.message, 1000);
+      if (!title || !message) return jsonResponse(req, { error: "Notice title and message are required." }, 400);
+      const { error } = await supabase.from("announcements").insert([{
+        title,
+        message,
+        type: ["general", "urgent", "exam", "holiday", "live"].includes(body.type) ? body.type : "general",
         is_active: true,
-      };
-      const { error } = await supabase.from("announcements").insert([payload]);
-      if (error) return jsonResponse({ error: error.message }, 400);
-      return jsonResponse({ success: true }, 201);
+      }]);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true }, 201);
     }
 
-    // GET /admin/drive-config
     if (pathname === "/admin/drive-config" && method === "GET") {
-      const webhookUrl = Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || DEFAULT_DRIVE_WEBHOOK;
-      return jsonResponse({
-        configured: Boolean(webhookUrl),
-        webhookUrl: `${webhookUrl.slice(0, 35)}...${webhookUrl.slice(-10)}`,
-        fullWebhookUrl: webhookUrl,
-        secretKey: "Set in Edge Function Secret (OAV_DRIVE_SECRET_KEY)",
-        method: "Google Apps Script Webhook",
+      const webhookUrl = (Deno.env.get("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
+      const hasSecret = Boolean((Deno.env.get("OAV_DRIVE_SECRET_KEY") || "").trim());
+      return jsonResponse(req, {
+        configured: Boolean(webhookUrl && hasSecret),
+        webhookConfigured: Boolean(webhookUrl),
+        secretConfigured: hasSecret,
+        webhookUrl: webhookUrl ? `${webhookUrl.slice(0, 35)}...${webhookUrl.slice(-8)}` : "",
+        method: webhookUrl && hasSecret ? "Google Apps Script Env Relay" : "Managed via Edge Secrets",
       }, 200);
     }
 
-    // Fallback 404
-    return jsonResponse({ error: `Endpoint not found: ${method} ${pathname}` }, 404);
+    return jsonResponse(req, { error: `Endpoint not found: ${method} ${pathname}` }, 404);
   } catch (err: any) {
-    return jsonResponse({ error: err.message || "Internal edge function error" }, 500);
+    return jsonResponse(req, { error: err.message || "Internal edge function error" }, 500);
   }
 });
