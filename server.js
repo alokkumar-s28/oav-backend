@@ -1127,6 +1127,7 @@ const server = http.createServer(async (req, res) => {
     // --- Public Aggregate Stats (zero PII) ---
     if (req.method === "GET" && url.pathname === "/api/stats") {
       const rows = db.prepare("SELECT city FROM students").all();
+      const lessonRow = db.prepare("SELECT COUNT(*) AS cnt FROM lessons").get();
       const districts = new Set();
       for (const r of rows) {
         const c = clean(r.city, 80);
@@ -1135,7 +1136,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         totalStudents: rows.length,
         districtCount: districts.size,
-        districts: Array.from(districts)
+        districts: Array.from(districts),
+        totalLessons: Number(lessonRow && lessonRow.cnt) || 0
       });
     }
 
@@ -1606,16 +1608,18 @@ const server = http.createServer(async (req, res) => {
 
       // Admin Attendance & Class Alerts Endpoints
       if (req.method === "GET" && url.pathname === "/api/admin/alerts") {
-        const hours = url.searchParams.has("hours")
-          ? Math.max(0, Math.min(720, Number(url.searchParams.get("hours")) || 24))
-          : 24;
+        const rawHours = url.searchParams.get("hours");
+        const parsedH = rawHours !== null && rawHours !== "" ? Number(rawHours) : 24;
+        const hours = Number.isFinite(parsedH) ? Math.max(0, Math.min(720, parsedH)) : 24;
         const summary = await runLocalIncompleteClassCheck({ dryRun: true, minAgeHours: hours });
         return send(res, 200, summary);
       }
 
       if (req.method === "POST" && url.pathname === "/api/admin/alerts/run") {
         const body = await readBody(req);
-        const minAgeHours = body.minAgeHours !== undefined ? Math.max(0, Math.min(720, Number(body.minAgeHours) || 24)) : 24;
+        const hasAge = body.minAgeHours !== undefined && body.minAgeHours !== null && String(body.minAgeHours).trim() !== "";
+        const parsedAge = hasAge ? Number(body.minAgeHours) : 24;
+        const minAgeHours = Number.isFinite(parsedAge) ? Math.max(0, Math.min(720, parsedAge)) : 24;
         const summary = await runLocalIncompleteClassCheck({ dryRun: false, minAgeHours });
         return send(res, 200, { success: true, ...summary });
       }
@@ -2177,7 +2181,9 @@ const server = http.createServer(async (req, res) => {
         return send(res, 401, { error: "Unauthorized cron trigger. Use POST with Admin auth or Bearer CRON_SECRET." });
       }
       const dryRun = url.searchParams.get("dryRun") === "1";
-      const minAgeHours = url.searchParams.has("minAgeHours") ? Math.max(0, Math.min(720, Number(url.searchParams.get("minAgeHours")) || 24)) : 24;
+      const rawAge = url.searchParams.get("minAgeHours");
+      const parsedAge = rawAge !== null && rawAge !== "" ? Number(rawAge) : 24;
+      const minAgeHours = Number.isFinite(parsedAge) ? Math.max(0, Math.min(720, parsedAge)) : 24;
       const summary = await runLocalIncompleteClassCheck({ dryRun, minAgeHours });
       return send(res, 200, { success: true, ...summary });
     }
