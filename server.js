@@ -390,7 +390,7 @@ async function sendIncompleteClassEmailBackup({ student, lesson, alertType, pare
       </div>
       <div style="padding: 22px;">
         <p style="color:#334155; font-size:14px; line-height:1.6;">
-          Dear <strong>${escHtmlServer(student.full_name)}</strong> &amp; Guardian (${escHtmlServer(student.parent_name || "Parent")}),<br>
+          Dear <strong>${escHtmlServer(student.full_name)}</strong>${parentMobile ? ` &amp; Guardian (${escHtmlServer(student.parent_name || "Parent")})` : ""},<br>
           The following Class <strong>${escHtmlServer(student.student_class)}</strong> lesson has not been completed within 24 hours of publishing:
         </p>
         <div style="background:#fff7ed; border:1px solid #fed7aa; border-radius:10px; padding:14px; margin:14px 0; font-size:14px;">
@@ -398,7 +398,7 @@ async function sendIncompleteClassEmailBackup({ student, lesson, alertType, pare
           <div><strong>Lesson:</strong> ${escHtmlServer(lesson.title)}</div>
           <div><strong>Status:</strong> <span style="color:#c2410c; font-weight:700;">${statusLabel}</span></div>
           <div><strong>Student Phone:</strong> ${escHtmlServer(student.mobile)}</div>
-          <div><strong>Parent Phone:</strong> ${escHtmlServer(parentMobile)}</div>
+          ${parentMobile ? `<div><strong>Parent Phone:</strong> ${escHtmlServer(parentMobile)}</div>` : ""}
         </div>
       </div>
     </div>
@@ -646,13 +646,19 @@ try {
     console.log("[Migration] ✅ Added drive_file_url column to payments table.");
   }
 
-  // Ensure parent contact columns exist on students table
+  // Ensure parent contact & single-session lock columns exist on students table
   const refreshedStudentCols = db.prepare("PRAGMA table_info(students)").all().map(c => c.name);
   if (!refreshedStudentCols.includes("parent_mobile")) {
     db.exec("ALTER TABLE students ADD COLUMN parent_mobile TEXT");
   }
   if (!refreshedStudentCols.includes("parent_name")) {
     db.exec("ALTER TABLE students ADD COLUMN parent_name TEXT");
+  }
+  if (!refreshedStudentCols.includes("active_session_nonce")) {
+    db.exec("ALTER TABLE students ADD COLUMN active_session_nonce TEXT");
+  }
+  if (!refreshedStudentCols.includes("active_session_expires_at")) {
+    db.exec("ALTER TABLE students ADD COLUMN active_session_expires_at TEXT");
   }
 
   // Ensure lessons.created_at exists for 24h missed-class age calculation
@@ -699,7 +705,7 @@ const seedCourses = [
   ["Mathematics mastery", "Mathematics", "VI", "Whole numbers, basic geometry, fractions and decimals."],
   ["English communication", "English", "VI", "Grammar essentials, comprehension and vocabulary."],
   ["Social Studies explorer", "Social Studies", "VI", "Our earth, early civilizations and community."],
-  
+
   ["Science mastery", "Science", "VII", "Nutrition, heat, physical & chemical changes, respiration."],
   ["Mathematics mastery", "Mathematics", "VII", "Integers, fractions, algebraic expressions and simple equations."],
   ["English communication", "English", "VII", "Grammar, prose, poetry and writing skills."],
@@ -956,21 +962,31 @@ function isAdmin(req, url) {
   return safeCompareToken(sig, signAdminSession(expStr));
 }
 
+const SINGLE_SESSION_IDLE_MS = 30 * 60 * 1000;
+
 function studentSession(req) {
   const token = cookieValue(req, "oav_session");
-  const session = sessions.get(token);
-  if (!session || session.expiresAt < Date.now()) {
-    if (token) sessions.delete(token);
+  if (!token) return null;
+  const row = db.prepare("SELECT enrollment_id, active_session_nonce, active_session_expires_at FROM students WHERE active_session_nonce = ?").get(token);
+  if (!row || !row.active_session_expires_at) return null;
+  const expMs = Date.parse(row.active_session_expires_at);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+    db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ? AND active_session_nonce = ?")
+      .run(row.enrollment_id, token);
     return null;
   }
-  return getStudent(session.enrollmentId);
+  if (expMs - Date.now() < 25 * 60 * 1000) {
+    const nextIso = new Date(Date.now() + SINGLE_SESSION_IDLE_MS).toISOString();
+    db.prepare("UPDATE students SET active_session_expires_at = ? WHERE enrollment_id = ? AND active_session_nonce = ?")
+      .run(nextIso, row.enrollment_id, token);
+  }
+  return getStudent(row.enrollment_id);
 }
 
-function createStudentSession(req, res, enrollmentId) {
-  const token = crypto.randomBytes(32).toString("hex");
-  sessions.set(token, { enrollmentId, expiresAt: Date.now() + SESSION_LIFETIME_MS });
+function createStudentSession(req, res, enrollmentId, nonceToken) {
+  const token = nonceToken || crypto.randomBytes(24).toString("hex");
   const secure = process.env.NODE_ENV === "production" || req.socket.encrypted ? "; Secure" : "";
-  res.setHeader("Set-Cookie", `oav_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_LIFETIME_MS / 1000}${secure}`);
+  res.setHeader("Set-Cookie", `oav_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${7 * 24 * 60 * 60}${secure}`);
 }
 
 function clearStudentSession(res) {
@@ -1053,11 +1069,11 @@ async function runLocalIncompleteClassCheck({ dryRun = false, minAgeHours = 24 }
         lesson_title: lesson.title,
         subject: lesson.subject,
         alert_type: alertType,
-        can_send: Boolean(parentMob)
+        can_send: Boolean(parentMob || studentMob)
       };
       pendingItems.push(item);
 
-      if (!dryRun && parentMob) {
+      if (!dryRun && (parentMob || studentMob)) {
         const dispatch = await dispatchStudentAndParentAlert({
           student,
           lesson,
@@ -1163,18 +1179,18 @@ const server = http.createServer(async (req, res) => {
       const studentName = stu ? stu.full_name : clean(body.studentName || "Admin Upload", 80);
       const driveRes = folderType === "payments"
         ? await uploadPaymentScreenshotToDrive({
-            screenshotData: imgCheck.dataUrl,
-            studentName,
-            enrollmentId,
-            transactionId: clean(body.transactionId, 40) || "ADMIN-TEST",
-            studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
-          })
+          screenshotData: imgCheck.dataUrl,
+          studentName,
+          enrollmentId,
+          transactionId: clean(body.transactionId, 40) || "ADMIN-TEST",
+          studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
+        })
         : await uploadStudentPhotoToDrive({
-            photoData: imgCheck.dataUrl,
-            studentName,
-            enrollmentId,
-            studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
-          });
+          photoData: imgCheck.dataUrl,
+          studentName,
+          enrollmentId,
+          studentClass: stu ? stu.student_class : (normalizeGradeServer(body.studentClass) || "VI")
+        });
       return send(res, 200, {
         success: true,
         fileId: driveRes.fileId,
@@ -1203,10 +1219,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const rawEnrollment = clean(body.enrollmentId, 50);
       const rawMobile = clean(body.mobile, 25);
-      
+
       // Clean mobile number (extract last 10 digits)
       const mobile = rawMobile.replace(/\D/g, "").slice(-10);
-      
+
       // Clean enrollment ID
       let enrollmentId = rawEnrollment.trim().toUpperCase();
       if (enrollmentId.startsWith("OAV-")) {
@@ -1222,11 +1238,18 @@ const server = http.createServer(async (req, res) => {
 
       // 1. Primary Search: Match Enrollment ID (case-insensitive, with or without OAV- prefix) AND mobile number
       let student = db.prepare(`
-        SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, parent_mobile, parent_name, status 
+        SELECT enrollment_id, full_name, mobile, email, student_class, school_type, city, school, photo, parent_mobile, parent_name, status, active_session_nonce, active_session_expires_at 
         FROM students 
         WHERE (UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?)) OR UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?)))
-          AND (mobile = ? OR mobile = ?)
-      `).get(enrollmentId, enrollmentId.startsWith("OAV-") ? enrollmentId.replace(/^OAV-/, "") : `OAV-${enrollmentId}`, mobile, rawMobile);
+          AND (mobile = ? OR mobile = ? OR mobile = ? OR mobile = ?)
+      `).get(
+        enrollmentId,
+        enrollmentId.startsWith("OAV-") ? enrollmentId.replace(/^OAV-/, "") : `OAV-${enrollmentId}`,
+        mobile,
+        `+91${mobile}`,
+        `91${mobile}`,
+        rawMobile
+      );
 
       // SECURITY: Only match when BOTH enrollment ID AND mobile number match
       // (No fallback searches — both fields are required for authentication)
@@ -1268,8 +1291,37 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      // Single-active-session lock per Student Enrollment ID
+      const incomingCookieToken = cookieValue(req, "oav_session");
+      const curNonce = String(student.active_session_nonce || "").trim();
+      const curExpMs = student.active_session_expires_at ? Date.parse(student.active_session_expires_at) : 0;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const lockActive = Boolean(curNonce && Number.isFinite(curExpMs) && curExpMs > nowMs);
+      const sameHolder = Boolean(incomingCookieToken && curNonce && safeCompareToken(incomingCookieToken, curNonce));
+      if (lockActive && !sameHolder) {
+        return send(res, 409, {
+          code: "SESSION_ALREADY_ACTIVE",
+          error: `Enrollment ID ${student.enrollment_id} is already logged in on another device or browser. Only one active session is allowed per Student ID at a time. Log out from the other device first or ask Admin to reset login.`
+        });
+      }
+
+      const newNonce = crypto.randomBytes(24).toString("hex");
+      const lockExpIso = new Date(nowMs + SINGLE_SESSION_IDLE_MS).toISOString();
+      const upd = db.prepare(`
+        UPDATE students SET active_session_nonce = ?, active_session_expires_at = ?
+        WHERE enrollment_id = ?
+          AND (active_session_nonce IS NULL OR active_session_expires_at IS NULL OR active_session_expires_at <= ? OR active_session_nonce = ?)
+      `).run(newNonce, lockExpIso, student.enrollment_id, nowIso, sameHolder ? curNonce : "__NO_MATCH__");
+      if (!upd || upd.changes === 0) {
+        return send(res, 409, {
+          code: "SESSION_ALREADY_ACTIVE",
+          error: `Enrollment ID ${student.enrollment_id} was just logged in from another device. Only one active session is allowed at a time.`
+        });
+      }
+
       // Allow verified/active students
-      createStudentSession(req, res, student.enrollment_id);
+      createStudentSession(req, res, student.enrollment_id, newNonce);
 
       // Asynchronously dispatch student login alert to admin
       sendAdminNotificationEmail({
@@ -1373,18 +1425,26 @@ const server = http.createServer(async (req, res) => {
       }
 
       const body = await readBody(req);
-      const parentMobile = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
+      const rawParent = String(body.parentMobile ?? body.parent_mobile ?? "").trim();
+      const clearRequested = body.clear === true || rawParent === "";
       const parentName = clean(body.parentName || body.parent_name, 120);
       const registeredMobile = normalizeIndianMobile(student.mobile);
 
-      if (!parentMobile) {
-        return send(res, 400, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number (starting with 6-9)." });
-      }
-      if (registeredMobile && parentMobile === registeredMobile) {
-        return send(res, 400, { error: "Parent/Guardian mobile number must be different from your own registered mobile number." });
+      let parentMobile = null;
+      if (!clearRequested) {
+        parentMobile = normalizeIndianMobile(rawParent);
+        if (!parentMobile) {
+          return send(res, 400, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number (starting with 6-9), or leave empty to clear." });
+        }
+        if (registeredMobile && parentMobile === registeredMobile) {
+          return send(res, 400, { error: "Parent/Guardian mobile number must be different from your own registered mobile number." });
+        }
       }
 
-      if (parentName) {
+      if (clearRequested) {
+        db.prepare("UPDATE students SET parent_mobile = NULL, parent_name = NULL WHERE enrollment_id = ?")
+          .run(student.enrollment_id);
+      } else if (parentName) {
         db.prepare("UPDATE students SET parent_mobile = ?, parent_name = ? WHERE enrollment_id = ?")
           .run(parentMobile, parentName, student.enrollment_id);
       } else {
@@ -1395,14 +1455,39 @@ const server = http.createServer(async (req, res) => {
       const updatedStudent = getStudent(student.enrollment_id);
       return send(res, 200, {
         success: true,
+        cleared: clearRequested,
         parent_mobile: parentMobile,
-        parent_name: updatedStudent ? updatedStudent.parent_name : parentName,
+        parent_name: clearRequested ? null : (updatedStudent ? updatedStudent.parent_name : parentName),
         student: updatedStudent
       });
     }
 
+    // --- Student heartbeat ---
+    if (req.method === "POST" && url.pathname === "/api/student/heartbeat") {
+      const student = studentSession(req);
+      if (!student) {
+        clearStudentSession(res);
+        return send(res, 401, { authenticated: false, error: "Session expired or ended." });
+      }
+      if (student.status !== "active" && student.status !== "verified") {
+        clearStudentSession(res);
+        return send(res, 403, { authenticated: false, error: "Account is not active." });
+      }
+      const token = cookieValue(req, "oav_session");
+      const nextIso = new Date(Date.now() + SINGLE_SESSION_IDLE_MS).toISOString();
+      if (token) {
+        db.prepare("UPDATE students SET active_session_expires_at = ? WHERE enrollment_id = ? AND active_session_nonce = ?")
+          .run(nextIso, student.enrollment_id, token);
+      }
+      return send(res, 200, { success: true, active: true });
+    }
+
     // --- Student logout ---
     if (req.method === "POST" && url.pathname === "/api/student/logout") {
+      const token = cookieValue(req, "oav_session");
+      if (token) {
+        db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE active_session_nonce = ?").run(token);
+      }
       clearStudentSession(res);
       return send(res, 200, { success: true });
     }
@@ -1441,7 +1526,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "GET" && url.pathname === "/api/admin/overview") {
         const count = status => db.prepare("SELECT COUNT(*) AS count FROM students WHERE status = ?").get(status).count;
         const totalRevenue = db.prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE status = 'verified'").get().total;
-        
+
         // Distribution by class
         const classDist = db.prepare("SELECT student_class, COUNT(*) as count FROM students GROUP BY student_class").all();
 
@@ -1473,7 +1558,7 @@ const server = http.createServer(async (req, res) => {
         const classFilter = clean(url.searchParams.get("class"), 10);
         const statusFilter = clean(url.searchParams.get("status"), 20);
 
-        let sql = `SELECT id, enrollment_id, full_name, mobile, parent_mobile, parent_name, email, student_class, school_type, city, school, photo, drive_photo_url, status, created_at FROM students WHERE 1=1`;
+        let sql = `SELECT id, enrollment_id, full_name, mobile, parent_mobile, parent_name, email, student_class, school_type, city, school, photo, drive_photo_url, status, active_session_nonce, active_session_expires_at, created_at FROM students WHERE 1=1`;
         const params = [];
 
         if (query) {
@@ -1491,10 +1576,17 @@ const server = http.createServer(async (req, res) => {
         }
 
         sql += ` ORDER BY created_at DESC LIMIT 300`;
-        const students = db.prepare(sql).all(...params).map(s => ({
-          ...s,
-          roll_no: computeServerRollNo(s.id)
-        }));
+        const students = db.prepare(sql).all(...params).map(s => {
+          const expMs = s.active_session_expires_at ? Date.parse(s.active_session_expires_at) : 0;
+          const sessionActive = Boolean(s.active_session_nonce && Number.isFinite(expMs) && expMs > Date.now());
+          const { active_session_nonce, ...safeStudent } = s;
+          return {
+            ...safeStudent,
+            session_active: sessionActive,
+            session_expires_at: s.active_session_expires_at || null,
+            roll_no: computeServerRollNo(s.id)
+          };
+        });
         return send(res, 200, { students });
       }
 
@@ -1590,8 +1682,20 @@ const server = http.createServer(async (req, res) => {
         if (!['active', 'pending_payment', 'payment_review', 'suspended', 'rejected'].includes(newStatus)) {
           return send(res, 400, { error: "Invalid status value." });
         }
-        db.prepare("UPDATE students SET status = ? WHERE enrollment_id = ?").run(newStatus, enrollmentId);
+        if (newStatus !== 'active' && newStatus !== 'verified') {
+          db.prepare("UPDATE students SET status = ?, active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ?").run(newStatus, enrollmentId);
+        } else {
+          db.prepare("UPDATE students SET status = ? WHERE enrollment_id = ?").run(newStatus, enrollmentId);
+        }
         return send(res, 200, { success: true });
+      }
+
+      // Admin Force Reset Active Student Login Session Lock
+      const matchResetSession = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9_-]+)\/reset-session$/);
+      if (req.method === "POST" && matchResetSession) {
+        const enrollmentId = matchResetSession[1];
+        db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ?").run(enrollmentId);
+        return send(res, 200, { success: true, message: "Student session lock cleared." });
       }
 
       // Admin Delete Student Permanently
@@ -1831,26 +1935,25 @@ const server = http.createServer(async (req, res) => {
       };
 
       if (!validId(record.enrollmentId) ||
-          !/^[A-Za-z .'-]{2,80}$/.test(record.name) ||
-          !/^[6-9]\d{9}$/.test(record.mobile) ||
-          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(record.email) ||
-          !/^(VI|VII|VIII|IX|X)$/i.test(record.studentClass) ||
-          !record.city) {
+        !/^[A-Za-z .'-]{2,80}$/.test(record.name) ||
+        !/^[6-9]\d{9}$/.test(record.mobile) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(record.email) ||
+        !/^(VI|VII|VIII|IX|X)$/i.test(record.studentClass) ||
+        !record.city) {
         return send(res, 400, { error: "Please provide valid student enrollment details." });
       }
 
-      // Check if student already enrolled
-      const existing = db.prepare("SELECT enrollment_id, status FROM students WHERE mobile = ? OR email = ?").get(record.mobile, record.email);
+      // Multiple students (siblings, etc.) may register with the same mobile or email.
+      // Only reuse an unsubmitted pending_payment row if exact same name, class, and mobile match.
+      const existing = db.prepare(`
+        SELECT enrollment_id, status FROM students
+        WHERE mobile = ? AND student_class = ? AND status = 'pending_payment' AND LOWER(TRIM(full_name)) = LOWER(TRIM(?))
+      `).get(record.mobile, record.studentClass, record.name);
       if (existing) {
-        if (existing.status === 'active' || existing.status === 'verified') {
-          return send(res, 409, { error: "An active student account is already registered with this mobile number or email. Please log in directly to your study room dashboard." });
-        }
-
-        // Update details
         db.prepare(`
-          UPDATE students SET full_name = ?, student_class = ?, school_type = ?, city = ?, school = ?
+          UPDATE students SET full_name = ?, email = ?, student_class = ?, school_type = ?, city = ?, school = ?
           WHERE enrollment_id = ?
-        `).run(record.name, record.studentClass, record.schoolType, record.city, record.school || null, existing.enrollment_id);
+        `).run(record.name, record.email, record.studentClass, record.schoolType, record.city, record.school || null, existing.enrollment_id);
 
         sendAdminNotificationEmail({
           eventType: "student_enrollment",
@@ -2047,7 +2150,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 403, { error: `Access Denied: Your batch registration grants access only to Class ${studentGrade}.` });
       }
       const studentClass = (adminOk ? requestedClass : studentGrade) || "VI";
-      
+
       let lessons;
       if (student) {
         lessons = db.prepare(`
@@ -2252,13 +2355,13 @@ const server = http.createServer(async (req, res) => {
             filePath = path.join(FRONTEND_ROOT, match);
             requested = match;
           }
-        } catch (e) {}
+        } catch (e) { }
       }
     }
 
     if (!filePath.startsWith(FRONTEND_ROOT + path.sep) ||
-        !fs.existsSync(filePath) ||
-        fs.statSync(filePath).isDirectory()) {
+      !fs.existsSync(filePath) ||
+      fs.statSync(filePath).isDirectory()) {
       return send(res, 404, { error: "File not found" });
     }
 

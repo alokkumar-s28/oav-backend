@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS students (
     drive_photo_url TEXT,
     parent_mobile VARCHAR(20),
     parent_name VARCHAR(120),
+    active_session_nonce VARCHAR(64),
+    active_session_expires_at TIMESTAMP WITH TIME ZONE,
     status VARCHAR(30) NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'payment_review', 'active', 'verified', 'suspended', 'rejected')),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP

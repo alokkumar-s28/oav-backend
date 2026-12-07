@@ -217,7 +217,10 @@ async function isAdminAuthorized(req: Request, validToken: string): Promise<bool
   return Boolean(sig && timingSafeEqualStr(sig, expectedSig));
 }
 
-async function resolveStudentSession(req: Request): Promise<any | null> {
+const SINGLE_SESSION_IDLE_MS = 30 * 60 * 1000;
+const fallbackEdgeLocks = new Map<string, { nonce: string; expiresAt: number }>();
+
+async function readStudentSessionTokenRaw(req: Request): Promise<{ enrollmentId: string; exp: number; nonce: string } | null> {
   const secret = getStudentSessionSecret();
   if (!secret) return null;
   const cookies = parseCookies(req);
@@ -231,12 +234,39 @@ async function resolveStudentSession(req: Request): Promise<any | null> {
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000) || !cleanId || !nonce || !sig) return null;
   const expected = await hmacHex(secret, `student:${expStr}:${cleanId}:${nonce}`);
   if (!timingSafeEqualStr(sig, expected)) return null;
+  return { enrollmentId: cleanId, exp, nonce };
+}
 
-  const { data: student, error: stErr } = await supabase.from("students").select("*").eq("enrollment_id", cleanId).maybeSingle();
+async function resolveStudentSession(req: Request): Promise<any | null> {
+  const token = await readStudentSessionTokenRaw(req);
+  if (!token) return null;
+
+  const { data: student, error: stErr } = await supabase.from("students").select("*").eq("enrollment_id", token.enrollmentId).maybeSingle();
   if (stErr || !student) return null;
+
+  const hasDbLockCols = Object.prototype.hasOwnProperty.call(student, "active_session_nonce");
+  if (hasDbLockCols) {
+    const dbNonce = String(student.active_session_nonce || "").trim();
+    const dbExpMs = student.active_session_expires_at ? Date.parse(student.active_session_expires_at) : 0;
+    if (!dbNonce || !timingSafeEqualStr(token.nonce, dbNonce) || !Number.isFinite(dbExpMs) || dbExpMs <= Date.now()) {
+      return null;
+    }
+    if (dbExpMs - Date.now() < 25 * 60 * 1000) {
+      const nextIso = new Date(Date.now() + SINGLE_SESSION_IDLE_MS).toISOString();
+      await supabase.from("students").update({ active_session_expires_at: nextIso }).eq("enrollment_id", student.enrollment_id).eq("active_session_nonce", dbNonce);
+    }
+  } else {
+    const mem = fallbackEdgeLocks.get(String(student.enrollment_id).toUpperCase());
+    if (mem) {
+      if (!timingSafeEqualStr(token.nonce, mem.nonce) || mem.expiresAt <= Date.now()) return null;
+      mem.expiresAt = Date.now() + SINGLE_SESSION_IDLE_MS;
+    }
+  }
+
   const { data: allStudents } = await supabase.from("students").select("id, enrollment_id").order("id", { ascending: true }).limit(10000);
   const withRoll = assignRollNumbers(allStudents || [student]).find((s) => s.enrollment_id === student.enrollment_id);
-  return { ...student, roll_no: withRoll?.roll_no ?? null };
+  const { active_session_nonce, ...safeStudent } = student;
+  return { ...safeStudent, roll_no: withRoll?.roll_no ?? null };
 }
 
 function validateImageDataUrl(rawUrl: string): { valid: boolean; error?: string; mimeType?: string; ext?: string; dataUrl?: string } {
@@ -433,17 +463,20 @@ serve(async (req: Request) => {
       if (!student_class) return jsonResponse(req, { error: "Please select a valid class (VI to X)." }, 400);
       if (!city) return jsonResponse(req, { error: "Please select a valid district or city." }, 400);
 
-      const [{ data: byMob }, { data: byMail }] = await Promise.all([
-        supabase.from("students").select("enrollment_id, status").eq("mobile", mobile).limit(5),
-        supabase.from("students").select("enrollment_id, status").eq("email", email).limit(5),
-      ]);
+      // Multiple students (siblings, etc.) may register & log in with the same mobile or email.
+      // Reuse pending_payment only when exact same mobile, class, and name double-submitted.
+      const { data: existingSameMobClass } = await supabase
+        .from("students")
+        .select("enrollment_id, status, full_name")
+        .eq("mobile", mobile)
+        .eq("student_class", student_class)
+        .eq("status", "pending_payment")
+        .limit(10);
 
-      const matches = [...(byMob || []), ...(byMail || [])];
-      if (matches.find((s) => s.status === "active" || s.status === "verified")) {
-        return jsonResponse(req, { error: "An active student account is already registered with this mobile number or email. Please log in directly." }, 409);
-      }
-
-      const pendingMatch = matches.find((s) => s.status === "pending_payment" || s.status === "payment_review");
+      const cleanFullLower = full_name.toLowerCase();
+      const pendingMatch = (existingSameMobClass || []).find(
+        (s: any) => String(s.full_name || "").trim().toLowerCase() === cleanFullLower
+      );
       if (pendingMatch) {
         return jsonResponse(req, { success: true, reused: true, enrollmentId: pendingMatch.enrollment_id }, 200);
       }
@@ -592,20 +625,91 @@ serve(async (req: Request) => {
         return jsonResponse(req, { code: "ACCOUNT_SUSPENDED", status: student.status, error: "Account Suspended. Contact helpline +91 89175 31123." }, 403);
       }
 
-      const exp = String(Math.floor(Date.now() / 1000) + STUDENT_SESSION_TTL_SEC);
+      // Single-active-session lock per Student Enrollment ID
+      const incomingToken = await readStudentSessionTokenRaw(req);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const hasDbLockCols = Object.prototype.hasOwnProperty.call(student, "active_session_nonce");
+      const memLock = fallbackEdgeLocks.get(String(student.enrollment_id).toUpperCase());
+      const curNonce = hasDbLockCols ? String(student.active_session_nonce || "").trim() : (memLock ? memLock.nonce : "");
+      const curExpMs = hasDbLockCols ? (student.active_session_expires_at ? Date.parse(student.active_session_expires_at) : 0) : (memLock ? memLock.expiresAt : 0);
+      const lockActive = Boolean(curNonce && Number.isFinite(curExpMs) && curExpMs > nowMs);
+      const sameHolder = Boolean(incomingToken && incomingToken.enrollmentId === String(student.enrollment_id).toUpperCase() && curNonce && timingSafeEqualStr(incomingToken.nonce, curNonce));
+      if (lockActive && !sameHolder) {
+        return jsonResponse(req, {
+          code: "SESSION_ALREADY_ACTIVE",
+          error: `Enrollment ID ${student.enrollment_id} is already logged in on another device or browser. Only one active session is allowed per Student ID at a time.`
+        }, 409);
+      }
+
+      const exp = String(Math.floor(nowMs / 1000) + STUDENT_SESSION_TTL_SEC);
       const nonceBytes = crypto.getRandomValues(new Uint8Array(8));
       const nonce = Array.from(nonceBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const lockExpIso = new Date(nowMs + SINGLE_SESSION_IDLE_MS).toISOString();
+
+      if (hasDbLockCols) {
+        const orClauses = ["active_session_nonce.is.null", "active_session_expires_at.is.null", `active_session_expires_at.lte.${nowIso}`];
+        if (sameHolder && /^[a-f0-9]{16,64}$/i.test(curNonce)) {
+          orClauses.push(`active_session_nonce.eq.${curNonce}`);
+        }
+        const lockUpd = await supabase
+          .from("students")
+          .update({ active_session_nonce: nonce, active_session_expires_at: lockExpIso })
+          .eq("enrollment_id", student.enrollment_id)
+          .or(orClauses.join(","))
+          .select("enrollment_id");
+        if (lockUpd.error) {
+          if (/active_session_nonce|active_session_expires_at/i.test(String(lockUpd.error.message || ""))) {
+            fallbackEdgeLocks.set(String(student.enrollment_id).toUpperCase(), { nonce, expiresAt: nowMs + SINGLE_SESSION_IDLE_MS });
+          } else {
+            return jsonResponse(req, { error: lockUpd.error.message }, 500);
+          }
+        } else if (!lockUpd.data || lockUpd.data.length === 0) {
+          return jsonResponse(req, {
+            code: "SESSION_ALREADY_ACTIVE",
+            error: `Enrollment ID ${student.enrollment_id} was just logged in on another device. Only one active session is allowed at a time.`
+          }, 409);
+        }
+      } else {
+        fallbackEdgeLocks.set(String(student.enrollment_id).toUpperCase(), { nonce, expiresAt: nowMs + SINGLE_SESSION_IDLE_MS });
+      }
+
       const sig = await hmacHex(secret, `student:${exp}:${student.enrollment_id}:${nonce}`);
       const cookieVal = `${STUDENT_COOKIE_NAME}=${encodeURIComponent(`${exp}.${student.enrollment_id}.${nonce}.${sig}`)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${STUDENT_SESSION_TTL_SEC}${cookieSecurityAttr(req)}`;
+      const { active_session_nonce, ...safeStudent } = student;
 
-      return jsonResponse(req, { success: true, student, redirect: "dashboard.html" }, 200, { "Set-Cookie": cookieVal });
+      return jsonResponse(req, { success: true, student: safeStudent, redirect: "dashboard.html" }, 200, { "Set-Cookie": cookieVal });
     }
 
     // POST /student/logout
     if (pathname === "/student/logout" && method === "POST") {
+      const token = await readStudentSessionTokenRaw(req);
+      if (token) {
+        const mem = fallbackEdgeLocks.get(String(token.enrollmentId).toUpperCase());
+        if (mem && timingSafeEqualStr(token.nonce, mem.nonce)) fallbackEdgeLocks.delete(String(token.enrollmentId).toUpperCase());
+        await supabase.from("students").update({ active_session_nonce: null, active_session_expires_at: null }).eq("enrollment_id", token.enrollmentId).eq("active_session_nonce", token.nonce);
+      }
       return jsonResponse(req, { success: true }, 200, {
         "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${cookieSecurityAttr(req)}`,
       });
+    }
+
+    // POST /student/heartbeat
+    if (pathname === "/student/heartbeat" && method === "POST") {
+      const token = await readStudentSessionTokenRaw(req);
+      const student = token ? await resolveStudentSession(req) : null;
+      if (!student) {
+        return jsonResponse(req, { authenticated: false, error: "Session expired or ended." }, 401, {
+          "Set-Cookie": `${STUDENT_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${cookieSecurityAttr(req)}`,
+        });
+      }
+      const nextExpMs = Date.now() + SINGLE_SESSION_IDLE_MS;
+      const mem = fallbackEdgeLocks.get(String(student.enrollment_id).toUpperCase());
+      if (mem) mem.expiresAt = nextExpMs;
+      if (token) {
+        await supabase.from("students").update({ active_session_expires_at: new Date(nextExpMs).toISOString() }).eq("enrollment_id", student.enrollment_id).eq("active_session_nonce", token.nonce);
+      }
+      return jsonResponse(req, { success: true, active: true }, 200);
     }
 
     // Authenticated Student Routes: /student/me, /dashboard, /student/photo, /student/parent-contact
@@ -688,17 +792,24 @@ serve(async (req: Request) => {
       if (pathname === "/student/parent-contact" && method === "POST") {
         const body = await readJsonSafe(req);
         if (!body) return jsonResponse(req, { error: "Invalid JSON payload." }, 400);
-        const parMob = normalizeIndianMobile(body.parentMobile || body.parent_mobile);
+        const rawPar = String(body.parentMobile ?? body.parent_mobile ?? "").trim();
+        const clearRequested = body.clear === true || rawPar === "";
         const parentName = clean(body.parentName || body.parent_name, 120);
         const regMob = normalizeIndianMobile(student.mobile);
-        if (!parMob) return jsonResponse(req, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number." }, 400);
-        if (regMob && parMob === regMob) return jsonResponse(req, { error: "Parent/Guardian number must differ from your registered mobile." }, 400);
 
-        const patch: Record<string, unknown> = { parent_mobile: parMob };
-        if (parentName) patch.parent_name = parentName;
+        let parMob: string | null = null;
+        if (!clearRequested) {
+          parMob = normalizeIndianMobile(rawPar);
+          if (!parMob) return jsonResponse(req, { error: "Please enter a valid 10-digit Indian Parent/Guardian mobile number, or leave empty to clear." }, 400);
+          if (regMob && parMob === regMob) return jsonResponse(req, { error: "Parent/Guardian number must differ from your registered mobile." }, 400);
+        }
+
+        const patch: Record<string, unknown> = clearRequested
+          ? { parent_mobile: null, parent_name: null }
+          : { parent_mobile: parMob, ...(parentName ? { parent_name: parentName } : {}) };
         const { error } = await updateWithSchemaFallback("students", patch, "enrollment_id", student.enrollment_id);
         if (error) return jsonResponse(req, { error: error.message }, 400);
-        return jsonResponse(req, { success: true, parent_mobile: parMob, parent_name: parentName || null }, 200);
+        return jsonResponse(req, { success: true, cleared: clearRequested, parent_mobile: parMob, parent_name: clearRequested ? null : (parentName || null) }, 200);
       }
     }
 
@@ -935,7 +1046,18 @@ serve(async (req: Request) => {
       const payments = pRes.data || [];
       const formatted = students.map((s: any) => {
         const p = payments.find((pay: any) => pay.enrollment_id === s.enrollment_id);
-        return { ...s, payment_status: p ? p.status : (s.status === "active" ? "verified" : "unpaid"), transaction_id: p ? p.transaction_id : null, amount: p ? p.amount : null, payment_id: p ? p.id : null };
+        const expMs = s.active_session_expires_at ? Date.parse(s.active_session_expires_at) : 0;
+        const sessionActive = Boolean(s.active_session_nonce && Number.isFinite(expMs) && expMs > Date.now());
+        const { active_session_nonce, ...safeStudent } = s;
+        return {
+          ...safeStudent,
+          session_active: sessionActive,
+          session_expires_at: s.active_session_expires_at || null,
+          payment_status: p ? p.status : (s.status === "active" ? "verified" : "unpaid"),
+          transaction_id: p ? p.transaction_id : null,
+          amount: p ? p.amount : null,
+          payment_id: p ? p.id : null
+        };
       });
       return jsonResponse(req, { students: formatted }, 200);
     }
@@ -982,13 +1104,28 @@ serve(async (req: Request) => {
       if (!["active", "pending_payment", "payment_review", "suspended", "rejected"].includes(status)) {
         return jsonResponse(req, { error: "Invalid status value." }, 400);
       }
-      let res = await supabase.from("students").update({ status }).eq("enrollment_id", enrollmentId).select("enrollment_id");
+      const statusPatch: Record<string, unknown> = { status };
+      if (status !== "active" && status !== "verified") {
+        statusPatch.active_session_nonce = null;
+        statusPatch.active_session_expires_at = null;
+      }
+      let res = await updateWithSchemaFallback("students", statusPatch, "enrollment_id", enrollmentId);
       if (res.error && status === "rejected") {
-        res = await supabase.from("students").update({ status: "suspended" }).eq("enrollment_id", enrollmentId).select("enrollment_id");
+        res = await updateWithSchemaFallback("students", { ...statusPatch, status: "suspended" }, "enrollment_id", enrollmentId);
       }
       if (res.error) return jsonResponse(req, { error: res.error.message }, 400);
       if (!res.data || res.data.length === 0) return jsonResponse(req, { error: "Student not found." }, 404);
       return jsonResponse(req, { success: true }, 200);
+    }
+
+    if (pathname.match(/^\/admin\/students\/[^/]+\/reset-session$/) && method === "POST") {
+      const decodedId = safeDecodeUriPart(pathname.split("/")[3] || "");
+      if (!decodedId.ok) return jsonResponse(req, { error: "Invalid URL encoding in enrollment ID." }, 400);
+      const enrollmentId = normalizeEnrollmentId(decodedId.value);
+      if (!enrollmentId) return jsonResponse(req, { error: "Invalid enrollment ID." }, 400);
+      const { error } = await updateWithSchemaFallback("students", { active_session_nonce: null, active_session_expires_at: null }, "enrollment_id", enrollmentId);
+      if (error) return jsonResponse(req, { error: error.message }, 400);
+      return jsonResponse(req, { success: true, message: "Student session lock cleared." }, 200);
     }
 
     const delStudentMatch = pathname.match(/^\/admin\/students\/([^/]+)$/);
