@@ -18,10 +18,11 @@ ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'completed';
 ALTER TABLE public.lesson_progress
 ADD COLUMN IF NOT EXISTS viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
 
--- Allow NULL completed_at when lesson has only been viewed so far
+-- Allow NULL completed_at (and no implicit timestamp default) when lesson has only been viewed so far
 DO $$
 BEGIN
     ALTER TABLE public.lesson_progress ALTER COLUMN completed_at DROP NOT NULL;
+    ALTER TABLE public.lesson_progress ALTER COLUMN completed_at DROP DEFAULT;
 EXCEPTION
     WHEN OTHERS THEN NULL;
 END $$;

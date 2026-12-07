@@ -77,7 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_courses_class_subject ON courses(student_class, s
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS lessons (
     id BIGSERIAL PRIMARY KEY,
-    course_id BIGINT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    course_id BIGINT REFERENCES courses(id) ON DELETE SET NULL,
     student_class VARCHAR(10) NOT NULL DEFAULT 'VI' CHECK (student_class IN ('VI', 'VII', 'VIII', 'IX', 'X')),
     subject VARCHAR(100) NOT NULL DEFAULT 'General',
     title VARCHAR(250) NOT NULL,
@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS lesson_progress (
     lesson_id BIGINT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
     status VARCHAR(20) NOT NULL DEFAULT 'completed' CHECK (status IN ('viewed', 'completed')),
     viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    completed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP WITH TIME ZONE,
     watch_time_seconds INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(enrollment_id, lesson_id)
 );

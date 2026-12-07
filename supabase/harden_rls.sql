@@ -29,7 +29,6 @@ DROP POLICY IF EXISTS "Public progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public study notes policy" ON public.study_notes;
 DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
 DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
-DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
 
 DROP POLICY IF EXISTS "Enable public enrollment insert" ON public.students;
 DROP POLICY IF EXISTS "Enable public payment submission" ON public.payments;
@@ -47,7 +46,16 @@ REVOKE ALL ON public.lessons FROM anon, authenticated;
 REVOKE ALL ON public.study_notes FROM anon, authenticated;
 REVOKE ALL ON public.lesson_progress FROM anon, authenticated;
 REVOKE ALL ON public.quiz_results FROM anon, authenticated;
-REVOKE ALL ON public.class_alert_logs FROM anon, authenticated;
+
+DO $$
+BEGIN
+    IF to_regclass('public.class_alert_logs') IS NOT NULL THEN
+        DROP POLICY IF EXISTS "Public class alert logs policy" ON public.class_alert_logs;
+        REVOKE ALL ON public.class_alert_logs FROM anon, authenticated;
+        GRANT ALL ON public.class_alert_logs TO service_role;
+        ALTER TABLE public.class_alert_logs FORCE ROW LEVEL SECURITY;
+    END IF;
+END $$;
 
 GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
@@ -69,7 +77,6 @@ ALTER TABLE public.students FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.payments FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.lesson_progress FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.quiz_results FORCE ROW LEVEL SECURITY;
-ALTER TABLE public.class_alert_logs FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.lessons FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.study_notes FORCE ROW LEVEL SECURITY;
 

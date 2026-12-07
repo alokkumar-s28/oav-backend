@@ -431,7 +431,7 @@ db.exec(`
     school_type TEXT,
     city TEXT NOT NULL,
     school TEXT,
-    status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','suspended','rejected')),
+    status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','verified','suspended','rejected')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS payments (
@@ -495,7 +495,8 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     message TEXT NOT NULL,
-    type TEXT NOT NULL DEFAULT 'general' CHECK(type IN ('general','urgent','exam','holiday')),
+    type TEXT NOT NULL DEFAULT 'general' CHECK(type IN ('general','urgent','exam','holiday','live')),
+    is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS quiz_results (
@@ -574,12 +575,16 @@ try {
     console.log("[Migration] ✅ Added drive_photo_url column to students table.");
   }
 
-  // Migrate students table CHECK constraint to include 'rejected' safely with FK disabled
+  // Migrate students table CHECK constraint to include 'rejected' and 'verified' safely with FK disabled
   const studentSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='students'").get()?.sql || "";
-  if (studentSql.includes("CHECK") && !studentSql.includes("'rejected'")) {
-    console.log("[Migration] Updating students table CHECK constraint to include 'rejected' status...");
+  if (studentSql.includes("CHECK") && (!studentSql.includes("'rejected'") || !studentSql.includes("'verified'"))) {
+    console.log("[Migration] Updating students table CHECK constraint to include 'verified' and 'rejected' statuses...");
     db.exec("PRAGMA foreign_keys = OFF;");
     try {
+      const hasParMob = studentCols.includes("parent_mobile");
+      const hasParName = studentCols.includes("parent_name");
+      const hasNonce = studentCols.includes("active_session_nonce");
+      const hasExp = studentCols.includes("active_session_expires_at");
       db.exec(`
         DROP TABLE IF EXISTS students_migrated;
         CREATE TABLE students_migrated (
@@ -592,13 +597,22 @@ try {
           school_type TEXT,
           city TEXT NOT NULL,
           school TEXT,
-          status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','suspended','rejected')),
+          status TEXT NOT NULL DEFAULT 'pending_payment' CHECK(status IN ('pending_payment','payment_review','active','verified','suspended','rejected')),
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           photo TEXT,
-          drive_photo_url TEXT
+          drive_photo_url TEXT,
+          parent_mobile TEXT,
+          parent_name TEXT,
+          active_session_nonce TEXT,
+          active_session_expires_at TEXT
         );
-        INSERT INTO students_migrated (id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url)
-        SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url FROM students;
+        INSERT INTO students_migrated (id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url, parent_mobile, parent_name, active_session_nonce, active_session_expires_at)
+        SELECT id, enrollment_id, full_name, mobile, email, student_class, school_type, city, school, status, created_at, photo, drive_photo_url,
+               ${hasParMob ? "parent_mobile" : "NULL"},
+               ${hasParName ? "parent_name" : "NULL"},
+               ${hasNonce ? "active_session_nonce" : "NULL"},
+               ${hasExp ? "active_session_expires_at" : "NULL"}
+        FROM students;
         DROP TABLE students;
         ALTER TABLE students_migrated RENAME TO students;
       `);
@@ -666,6 +680,12 @@ try {
   if (!refreshedLessonCols.includes("created_at")) {
     db.exec("ALTER TABLE lessons ADD COLUMN created_at TEXT");
     db.exec("UPDATE lessons SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL");
+  }
+
+  // Ensure announcements.is_active exists
+  const annCols = db.prepare("PRAGMA table_info(announcements)").all().map(c => c.name);
+  if (!annCols.includes("is_active")) {
+    db.exec("ALTER TABLE announcements ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
   }
 
   // Ensure lesson_progress supports 'viewed' status and nullable completed_at
@@ -781,7 +801,13 @@ function readBody(req, limit = 5_000_000) {
     req.on("end", () => {
       if (rejected) return;
       try {
-        resolve(JSON.parse(data || "{}"));
+        const parsed = JSON.parse(data || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("JSON body must be an object");
+          err.statusCode = 400;
+          return reject(err);
+        }
+        resolve(parsed);
       } catch {
         const err = new Error("Invalid JSON request body");
         err.statusCode = 400;
@@ -816,12 +842,39 @@ function validateImagePayloadServer(dataUrl, maxBytes = 5 * 1024 * 1024) {
   return { valid: true, mimeType: `image/${decl}`, ext: decl === "jpeg" ? "jpg" : decl, dataUrl: `data:image/${decl};base64,${b64}` };
 }
 
+function isPrivateHostServer(hostname) {
+  let h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!h) return true;
+  if (h.startsWith("::ffff:")) {
+    const mapped = h.slice(7);
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(mapped)) {
+      h = mapped;
+    } else {
+      const hexParts = mapped.split(":");
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          h = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        }
+      }
+    }
+  }
+  if (h === "localhost" || h === "::1" || h === "::" || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".localhost")) return true;
+  if (/^0\./.test(h) || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+  if (/^(f[cd]|fe[89ab])/i.test(h)) return true;
+  return false;
+}
+
 function safeExternalUrlServer(rawUrl) {
   const str = String(rawUrl || "").trim();
   if (!str) return "";
   try {
     const u = new URL(str);
     if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    if (isPrivateHostServer(u.hostname)) return "";
     return u.href;
   } catch {
     return "";
@@ -933,12 +986,15 @@ function signAdminSession(exp) {
 
 function makeAdminCookie(req, exp) {
   const value = `${exp}.${signAdminSession(exp)}`;
-  const secure = process.env.NODE_ENV === "production" || req.socket.encrypted ? "; Secure" : "";
+  const isHttps = process.env.NODE_ENV === "production" || (req && req.socket && req.socket.encrypted) || String((req && req.headers["x-forwarded-proto"]) || "").toLowerCase() === "https";
+  const secure = isHttps ? "; Secure" : "";
   return `${ADMIN_COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ADMIN_SESSION_TTL_SEC}${secure}`;
 }
 
-function clearAdminCookie() {
-  return `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+function clearAdminCookie(req) {
+  const isHttps = process.env.NODE_ENV === "production" || (req && req.socket && req.socket.encrypted) || String((req && req.headers["x-forwarded-proto"]) || "").toLowerCase() === "https";
+  const secure = isHttps ? "; Secure" : "";
+  return `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`;
 }
 
 function cookieValue(req, name) {
@@ -946,12 +1002,9 @@ function cookieValue(req, name) {
     .find(item => item.startsWith(`${name}=`))?.slice(name.length + 1) || "";
 }
 
-function isAdmin(req, url) {
+function isAdmin(req) {
   if (!ADMIN_TOKEN) return false;
-  let supplied = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
-  if (!supplied && url) {
-    supplied = String(url.searchParams.get("token") || "").trim();
-  }
+  const supplied = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
   if (supplied && safeCompareToken(supplied, ADMIN_TOKEN)) return true;
 
   const sessionCookie = cookieValue(req, ADMIN_COOKIE_NAME);
@@ -985,12 +1038,15 @@ function studentSession(req) {
 
 function createStudentSession(req, res, enrollmentId, nonceToken) {
   const token = nonceToken || crypto.randomBytes(24).toString("hex");
-  const secure = process.env.NODE_ENV === "production" || req.socket.encrypted ? "; Secure" : "";
+  const isHttps = process.env.NODE_ENV === "production" || (req && req.socket && req.socket.encrypted) || String((req && req.headers["x-forwarded-proto"]) || "").toLowerCase() === "https";
+  const secure = isHttps ? "; Secure" : "";
   res.setHeader("Set-Cookie", `oav_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${7 * 24 * 60 * 60}${secure}`);
 }
 
-function clearStudentSession(res) {
-  res.setHeader("Set-Cookie", "oav_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+function clearStudentSession(req, res) {
+  const isHttps = process.env.NODE_ENV === "production" || (req && req.socket && req.socket.encrypted) || String((req && req.headers["x-forwarded-proto"]) || "").toLowerCase() === "https";
+  const secure = isHttps ? "; Secure" : "";
+  res.setHeader("Set-Cookie", `oav_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
 }
 
 function computeServerRollNo(id) {
@@ -1112,10 +1168,12 @@ async function runLocalIncompleteClassCheck({ dryRun = false, minAgeHours = 24 }
 // --- HTTP server ---
 const server = http.createServer(async (req, res) => {
   // --- CORS Whitelist ---
+  const extraOrigins = String(process.env.ALLOWED_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
   const ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
-    "https://oavmantra.vercel.app"
+    "https://oavmantra.vercel.app",
+    ...extraOrigins
   ];
   const clientOrigin = req.headers.origin || "";
   res.setHeader("Vary", "Origin");
@@ -1137,9 +1195,13 @@ const server = http.createServer(async (req, res) => {
 
   if (!allow(req, "global", 120)) return send(res, 429, { error: "Too many requests. Please try again in a minute." });
 
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-
   try {
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      return send(res, 400, { error: "Malformed request URL or Host header." });
+    }
     // --- Public Aggregate Stats (zero PII) ---
     if (req.method === "GET" && url.pathname === "/api/stats") {
       const rows = db.prepare("SELECT city FROM students").all();
@@ -1160,7 +1222,7 @@ const server = http.createServer(async (req, res) => {
     // --- Authenticated Drive Relay ---
     if (req.method === "POST" && url.pathname === "/api/drive-upload") {
       if (!allow(req, "drive_upload", 20)) return send(res, 429, { error: "Rate limit exceeded." });
-      const adminOk = isAdmin(req, url);
+      const adminOk = isAdmin(req);
       const stu = adminOk ? null : studentSession(req);
       const stuActive = stu && (stu.status === "active" || stu.status === "verified");
       if (!adminOk && !stuActive) {
@@ -1170,6 +1232,9 @@ const server = http.createServer(async (req, res) => {
         return send(res, 503, { error: "Google Drive integration is not configured on the server." });
       }
       const body = await readBody(req, 6_000_000);
+      if (!adminOk && body.folderType === "payments") {
+        return send(res, 403, { error: "Payment proof uploads must be submitted via /api/payments." });
+      }
       const rawData = typeof body.base64Data === "string" ? body.base64Data : (typeof body.photo === "string" ? body.photo : "");
       const imgCheck = validateImagePayloadServer(rawData, 5 * 1024 * 1024);
       if (!imgCheck.valid) return send(res, 400, { error: imgCheck.error });
@@ -1207,7 +1272,7 @@ const server = http.createServer(async (req, res) => {
       const student = studentSession(req);
       if (!student) return send(res, 401, { authenticated: false });
       if (student.status !== "active" && student.status !== "verified") {
-        clearStudentSession(res);
+        clearStudentSession(req, res);
         return send(res, 403, { authenticated: false, error: "Your account is pending admin approval." });
       }
       return send(res, 200, { authenticated: true, student });
@@ -1396,9 +1461,12 @@ const server = http.createServer(async (req, res) => {
 
       // Save student photo in database (Lean storage: uses Drive URL when available to preserve database quota)
       const drivePhotoUrl = preUploadedDriveUrl || (driveResult ? (driveResult.webViewLink || driveResult.fileUrl) : null);
+      if (!drivePhotoUrl && imgCheck && imgCheck.dataUrl.length > 350_000) {
+        return send(res, 400, { error: "Photo exceeds inline database fallback size while Google Drive is unavailable. Please upload a smaller cropped photo (<250 KB)." });
+      }
       const photoToSave = drivePhotoUrl
         ? drivePhotoUrl
-        : (imgCheck ? imgCheck.dataUrl.slice(0, 350_000) : "");
+        : (imgCheck ? imgCheck.dataUrl : "");
       const cleanId = String(student.enrollment_id).trim().toUpperCase();
       const altId = cleanId.startsWith("OAV-") ? cleanId.replace(/^OAV-/, "") : `OAV-${cleanId}`;
       db.prepare("UPDATE students SET photo = ?, drive_photo_url = COALESCE(?, drive_photo_url) WHERE UPPER(TRIM(enrollment_id)) = ? OR UPPER(TRIM(enrollment_id)) = ?")
@@ -1466,11 +1534,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/student/heartbeat") {
       const student = studentSession(req);
       if (!student) {
-        clearStudentSession(res);
+        clearStudentSession(req, res);
         return send(res, 401, { authenticated: false, error: "Session expired or ended." });
       }
       if (student.status !== "active" && student.status !== "verified") {
-        clearStudentSession(res);
+        clearStudentSession(req, res);
         return send(res, 403, { authenticated: false, error: "Account is not active." });
       }
       const token = cookieValue(req, "oav_session");
@@ -1488,20 +1556,20 @@ const server = http.createServer(async (req, res) => {
       if (token) {
         db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE active_session_nonce = ?").run(token);
       }
-      clearStudentSession(res);
+      clearStudentSession(req, res);
       return send(res, 200, { success: true });
     }
 
     // --- Public Announcements ---
     if (req.method === "GET" && url.pathname === "/api/announcements") {
-      const announcements = db.prepare("SELECT id, title, message, type, created_at FROM announcements ORDER BY id DESC LIMIT 10").all();
+      const announcements = db.prepare("SELECT id, title, message, type, created_at FROM announcements WHERE is_active = 1 ORDER BY id DESC LIMIT 10").all();
       return send(res, 200, { announcements });
     }
 
     // --- Admin API endpoints ---
     if (url.pathname.startsWith("/api/admin/")) {
       if (req.method === "GET" && url.pathname === "/api/admin/session") {
-        return send(res, 200, { authenticated: isAdmin(req, url) });
+        return send(res, 200, { authenticated: isAdmin(req) });
       }
       if (req.method === "POST" && url.pathname === "/api/admin/login") {
         if (!allow(req, "admin_login", 10)) return send(res, 429, { error: "Too many login attempts. Please wait a minute." });
@@ -1516,11 +1584,11 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { success: true, authenticated: true });
       }
       if (req.method === "POST" && url.pathname === "/api/admin/logout") {
-        res.setHeader("Set-Cookie", clearAdminCookie());
+        res.setHeader("Set-Cookie", clearAdminCookie(req));
         return send(res, 200, { success: true });
       }
 
-      if (!isAdmin(req, url)) return send(res, 401, { error: "Administrator authentication required." });
+      if (!isAdmin(req)) return send(res, 401, { error: "Administrator authentication required." });
 
       // Admin Overview Stats
       if (req.method === "GET" && url.pathname === "/api/admin/overview") {
@@ -1594,10 +1662,24 @@ const server = http.createServer(async (req, res) => {
       const matchVerify = url.pathname.match(/^\/api\/admin\/payments\/(\d+)\/verify$/);
       if (req.method === "POST" && matchVerify) {
         const paymentId = Number(matchVerify[1]);
-        const payment = db.prepare("SELECT enrollment_id FROM payments WHERE id = ?").get(paymentId);
+        const payment = db.prepare("SELECT enrollment_id, status FROM payments WHERE id = ?").get(paymentId);
         if (!payment) return send(res, 404, { error: "Payment record not found." });
-        db.prepare("UPDATE payments SET status = 'verified' WHERE id = ?").run(paymentId);
-        db.prepare("UPDATE students SET status = 'active' WHERE enrollment_id = ?").run(payment.enrollment_id);
+        if (String(payment.status || "").toLowerCase() !== "pending_verification") {
+          return send(res, 409, { error: `Payment #${paymentId} is already ${payment.status}.` });
+        }
+        db.exec("BEGIN");
+        try {
+          const pUpd = db.prepare("UPDATE payments SET status = 'verified', verified_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending_verification'").run(paymentId);
+          if (!pUpd || pUpd.changes === 0) {
+            db.exec("ROLLBACK");
+            return send(res, 409, { error: `Payment #${paymentId} was already processed.` });
+          }
+          db.prepare("UPDATE students SET status = 'active' WHERE enrollment_id = ?").run(payment.enrollment_id);
+          db.exec("COMMIT");
+        } catch (txErr) {
+          db.exec("ROLLBACK");
+          throw txErr;
+        }
         const st = db.prepare("SELECT full_name, email, student_class FROM students WHERE enrollment_id = ?").get(payment.enrollment_id);
         const mailRes = st
           ? await sendStudentStatusEmail({ to: st.email, studentName: st.full_name, enrollmentId: payment.enrollment_id, studentClass: st.student_class, status: "active" })
@@ -1609,10 +1691,20 @@ const server = http.createServer(async (req, res) => {
       const matchReject = url.pathname.match(/^\/api\/admin\/payments\/(\d+)\/reject$/);
       if (req.method === "POST" && matchReject) {
         const paymentId = Number(matchReject[1]);
-        const payment = db.prepare("SELECT enrollment_id FROM payments WHERE id = ?").get(paymentId);
+        const payment = db.prepare("SELECT enrollment_id, status FROM payments WHERE id = ?").get(paymentId);
         if (!payment) return send(res, 404, { error: "Payment record not found." });
-        db.prepare("UPDATE payments SET status = 'rejected' WHERE id = ?").run(paymentId);
-        db.prepare("UPDATE students SET status = 'rejected' WHERE enrollment_id = ?").run(payment.enrollment_id);
+        if (String(payment.status || "").toLowerCase() !== "pending_verification") {
+          return send(res, 409, { error: `Payment #${paymentId} is already ${payment.status}.` });
+        }
+        db.exec("BEGIN");
+        try {
+          db.prepare("UPDATE payments SET status = 'rejected' WHERE id = ?").run(paymentId);
+          db.prepare("UPDATE students SET status = 'rejected', active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ?").run(payment.enrollment_id);
+          db.exec("COMMIT");
+        } catch (txErr) {
+          db.exec("ROLLBACK");
+          throw txErr;
+        }
         const st = db.prepare("SELECT full_name, email, student_class FROM students WHERE enrollment_id = ?").get(payment.enrollment_id);
         const mailRes = st
           ? await sendStudentStatusEmail({ to: st.email, studentName: st.full_name, enrollmentId: payment.enrollment_id, studentClass: st.student_class, status: "rejected" })
@@ -1649,13 +1741,13 @@ const server = http.createServer(async (req, res) => {
         if (fs.existsSync(configPath)) {
           let envContent = fs.readFileSync(configPath, "utf8");
           if (/^GOOGLE_DRIVE_WEBHOOK_URL=/m.test(envContent)) {
-            envContent = envContent.replace(/^GOOGLE_DRIVE_WEBHOOK_URL=.*/m, `GOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}`);
+            envContent = envContent.replace(/^GOOGLE_DRIVE_WEBHOOK_URL=.*/m, () => `GOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}`);
           } else {
             envContent += `\nGOOGLE_DRIVE_WEBHOOK_URL=${webhookUrl}\n`;
           }
           if (secretKey) {
             if (/^OAV_DRIVE_SECRET_KEY=/m.test(envContent)) {
-              envContent = envContent.replace(/^OAV_DRIVE_SECRET_KEY=.*/m, `OAV_DRIVE_SECRET_KEY=${secretKey}`);
+              envContent = envContent.replace(/^OAV_DRIVE_SECRET_KEY=.*/m, () => `OAV_DRIVE_SECRET_KEY=${secretKey}`);
             } else {
               envContent += `\nOAV_DRIVE_SECRET_KEY=${secretKey}\n`;
             }
@@ -1682,11 +1774,10 @@ const server = http.createServer(async (req, res) => {
         if (!['active', 'pending_payment', 'payment_review', 'suspended', 'rejected'].includes(newStatus)) {
           return send(res, 400, { error: "Invalid status value." });
         }
-        if (newStatus !== 'active' && newStatus !== 'verified') {
-          db.prepare("UPDATE students SET status = ?, active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ?").run(newStatus, enrollmentId);
-        } else {
-          db.prepare("UPDATE students SET status = ? WHERE enrollment_id = ?").run(newStatus, enrollmentId);
-        }
+        const upd = (newStatus !== 'active' && newStatus !== 'verified')
+          ? db.prepare("UPDATE students SET status = ?, active_session_nonce = NULL, active_session_expires_at = NULL WHERE UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?))").run(newStatus, enrollmentId)
+          : db.prepare("UPDATE students SET status = ? WHERE UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?))").run(newStatus, enrollmentId);
+        if (!upd || upd.changes === 0) return send(res, 404, { error: "Student not found." });
         return send(res, 200, { success: true });
       }
 
@@ -1694,20 +1785,33 @@ const server = http.createServer(async (req, res) => {
       const matchResetSession = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9_-]+)\/reset-session$/);
       if (req.method === "POST" && matchResetSession) {
         const enrollmentId = matchResetSession[1];
-        db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE enrollment_id = ?").run(enrollmentId);
+        const upd = db.prepare("UPDATE students SET active_session_nonce = NULL, active_session_expires_at = NULL WHERE UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?))").run(enrollmentId);
+        if (!upd || upd.changes === 0) return send(res, 404, { error: "Student not found." });
         return send(res, 200, { success: true, message: "Student session lock cleared." });
       }
 
       // Admin Delete Student Permanently
       const matchDeleteStudent = url.pathname.match(/^\/api\/admin\/students\/([A-Za-z0-9_-]+)$/);
       if (req.method === "DELETE" && matchDeleteStudent) {
-        const enrollmentId = matchDeleteStudent[1];
-        db.prepare("DELETE FROM class_alert_logs WHERE enrollment_id = ?").run(enrollmentId);
-        db.prepare("DELETE FROM lesson_progress WHERE enrollment_id = ?").run(enrollmentId);
-        db.prepare("DELETE FROM quiz_results WHERE enrollment_id = ?").run(enrollmentId);
-        db.prepare("DELETE FROM payments WHERE enrollment_id = ?").run(enrollmentId);
-        db.prepare("DELETE FROM students WHERE enrollment_id = ?").run(enrollmentId);
-        return send(res, 200, { success: true, message: `Student ${enrollmentId} permanently removed.` });
+        const target = matchDeleteStudent[1];
+        const found = /^\d+$/.test(target)
+          ? db.prepare("SELECT enrollment_id FROM students WHERE id = ?").get(Number(target))
+          : db.prepare("SELECT enrollment_id FROM students WHERE UPPER(TRIM(enrollment_id)) = UPPER(TRIM(?))").get(target);
+        if (!found) return send(res, 404, { error: "Student not found." });
+        const canonicalId = found.enrollment_id;
+        db.exec("BEGIN");
+        try {
+          db.prepare("DELETE FROM class_alert_logs WHERE enrollment_id = ?").run(canonicalId);
+          db.prepare("DELETE FROM lesson_progress WHERE enrollment_id = ?").run(canonicalId);
+          db.prepare("DELETE FROM quiz_results WHERE enrollment_id = ?").run(canonicalId);
+          db.prepare("DELETE FROM payments WHERE enrollment_id = ?").run(canonicalId);
+          db.prepare("DELETE FROM students WHERE enrollment_id = ?").run(canonicalId);
+          db.exec("COMMIT");
+        } catch (txErr) {
+          db.exec("ROLLBACK");
+          throw txErr;
+        }
+        return send(res, 200, { success: true, message: `Student ${canonicalId} permanently removed.` });
       }
 
       // Admin Attendance & Class Alerts Endpoints
@@ -1810,8 +1914,17 @@ const server = http.createServer(async (req, res) => {
       const matchDeleteLesson = url.pathname.match(/^\/api\/admin\/lessons\/(\d+)$/);
       if (req.method === "DELETE" && matchDeleteLesson) {
         const lessonId = Number(matchDeleteLesson[1]);
-        db.prepare("DELETE FROM lesson_progress WHERE lesson_id = ?").run(lessonId);
-        db.prepare("DELETE FROM lessons WHERE id = ?").run(lessonId);
+        db.exec("BEGIN");
+        try {
+          db.prepare("DELETE FROM class_alert_logs WHERE lesson_id = ?").run(lessonId);
+          db.prepare("DELETE FROM lesson_progress WHERE lesson_id = ?").run(lessonId);
+          const delRes = db.prepare("DELETE FROM lessons WHERE id = ?").run(lessonId);
+          db.exec("COMMIT");
+          if (!delRes || delRes.changes === 0) return send(res, 404, { error: "Lesson not found." });
+        } catch (txErr) {
+          db.exec("ROLLBACK");
+          throw txErr;
+        }
         return send(res, 200, { success: true });
       }
 
@@ -1863,15 +1976,28 @@ const server = http.createServer(async (req, res) => {
       }
 
 
+      // Admin Announcements Management
+      if (req.method === "GET" && url.pathname === "/api/admin/announcements") {
+        const announcements = db.prepare("SELECT id, title, message, type, is_active, created_at FROM announcements ORDER BY id DESC").all();
+        return send(res, 200, { announcements });
+      }
+
       // Admin Create Announcement
       if (req.method === "POST" && url.pathname === "/api/admin/announcements") {
         const body = await readBody(req);
-        const title = clean(body.title, 120);
-        const message = clean(body.message, 500);
-        const type = ['general', 'urgent', 'exam', 'holiday'].includes(body.type) ? body.type : 'general';
+        const title = clean(body.title, 180);
+        const message = clean(body.message, 1000);
+        const type = ['general', 'urgent', 'exam', 'holiday', 'live'].includes(body.type) ? body.type : 'general';
         if (!title || !message) return send(res, 400, { error: "Title and message are required." });
-        db.prepare("INSERT INTO announcements (title, message, type) VALUES (?, ?, ?)").run(title, message, type);
+        db.prepare("INSERT INTO announcements (title, message, type, is_active) VALUES (?, ?, ?, 1)").run(title, message, type);
         return send(res, 201, { success: true });
+      }
+
+      const matchDeleteAnnouncement = url.pathname.match(/^\/api\/admin\/announcements\/(\d+)$/);
+      if (req.method === "DELETE" && matchDeleteAnnouncement) {
+        const delRes = db.prepare("DELETE FROM announcements WHERE id = ?").run(Number(matchDeleteAnnouncement[1]));
+        if (!delRes || delRes.changes === 0) return send(res, 404, { error: "Announcement not found." });
+        return send(res, 200, { success: true });
       }
 
       // Admin CSV Export Endpoint
@@ -1987,13 +2113,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 201, { success: true, enrollmentId: record.enrollmentId });
     }
 
-    // --- Admin Notification Dispatch Endpoint (Authenticated Only) ---
+    // --- Admin Notification Dispatch Endpoint (Admin Only) ---
     if (req.method === "POST" && url.pathname === "/api/notify-admin") {
       if (!allow(req, "notify_admin", 10)) return send(res, 429, { error: "Rate limit exceeded." });
-      const adminOk = isAdmin(req, url);
-      const stu = adminOk ? null : studentSession(req);
-      if (!adminOk && !stu) {
-        return send(res, 401, { error: "Authentication required. Portal alerts trigger automatically server-side." });
+      if (!isAdmin(req)) {
+        return send(res, 403, { error: "Direct admin alerts require administrator authentication. Portal alerts trigger automatically server-side." });
       }
       const body = await readBody(req);
       if (body && (body.student || body.payment)) {
@@ -2025,6 +2149,12 @@ const server = http.createServer(async (req, res) => {
       if (student.status === "active" || student.status === "verified") {
         return send(res, 409, { error: "This student account is already active and verified." });
       }
+      if (student.status === "payment_review" || student.status === "pending_verification") {
+        return send(res, 409, { error: "Your payment proof is already submitted and awaiting verification." });
+      }
+      if (student.status === "suspended" || student.status === "rejected") {
+        return send(res, 403, { error: "Payment cannot be submitted for a suspended or rejected enrollment." });
+      }
 
       // At least one of transaction ID or payment screenshot is required
       const hasTx = tx && tx.length >= 5;
@@ -2033,20 +2163,19 @@ const server = http.createServer(async (req, res) => {
         validImg = validateImagePayloadServer(rawScreenshot, 5 * 1024 * 1024);
         if (!validImg.valid) return send(res, 400, { error: validImg.error });
       }
-      const screenshot = validImg ? validImg.dataUrl.slice(0, 500_000) : "";
-      const hasScreenshot = screenshot.length > 0;
+      const hasScreenshot = Boolean(validImg && validImg.dataUrl);
 
       if (!hasTx && !hasScreenshot) {
         return send(res, 400, { error: "Please provide a Transaction / UTR reference number (at least 5 characters) OR upload a payment screenshot. At least one is required." });
       }
 
-      // Upload payment screenshot to Google Drive if configured
+      // Upload full validated screenshot to Google Drive first if configured
       let driveProofResult = null;
       let driveProofError = null;
       if (isGoogleDriveConfigured() && hasScreenshot) {
         try {
           driveProofResult = await uploadPaymentScreenshotToDrive({
-            screenshotData: screenshot,
+            screenshotData: validImg.dataUrl,
             studentName: student.full_name,
             enrollmentId: student.enrollment_id,
             transactionId: hasTx ? tx : "SCREENSHOT_PROOF",
@@ -2064,8 +2193,12 @@ const server = http.createServer(async (req, res) => {
       }
 
       const driveProofUrl = driveProofResult ? (driveProofResult.webViewLink || driveProofResult.fileUrl) : null;
-      // Lean storage optimization: store Drive URL in payment_screenshot column if available to save database space
-      const screenshotToSave = driveProofUrl || (hasScreenshot ? screenshot : null);
+      if (!driveProofUrl && hasScreenshot && validImg.dataUrl.length > 450_000) {
+        return send(res, 400, {
+          error: "Screenshot exceeds inline database fallback size while Google Drive is unavailable. Please upload a smaller image (<320 KB) or enter your UTR / Transaction ID."
+        });
+      }
+      const screenshotToSave = driveProofUrl || (hasScreenshot ? validImg.dataUrl : null);
 
       db.prepare(`
         INSERT INTO payments (enrollment_id, amount, transaction_id, payment_screenshot, drive_file_url, payment_date, payment_method)
@@ -2107,7 +2240,7 @@ const server = http.createServer(async (req, res) => {
       const payments = db.prepare("SELECT amount, transaction_id, payment_date, payment_method, status FROM payments WHERE enrollment_id = ? ORDER BY id DESC").all(student.enrollment_id);
 
       if (student.status !== "active" && student.status !== "verified") {
-        clearStudentSession(res);
+        clearStudentSession(req, res);
         return send(res, 200, { authenticated: false, student, courses: [], payments });
       }
 
@@ -2139,12 +2272,16 @@ const server = http.createServer(async (req, res) => {
     // --- Lessons for Class / Student ---
     if (req.method === "GET" && url.pathname === "/api/lessons") {
       const student = studentSession(req);
-      const adminOk = isAdmin(req, url);
+      const adminOk = isAdmin(req);
       const activeStudent = student && (student.status === "active" || student.status === "verified");
       if (!activeStudent && !adminOk) {
         return send(res, 401, { error: "Please log in with an active student account to access lessons." });
       }
-      const requestedClass = normalizeGradeServer(url.searchParams.get("class"));
+      const rawClass = url.searchParams.get("class");
+      if (rawClass !== null && rawClass.trim() !== "" && !normalizeGradeServer(rawClass)) {
+        return send(res, 400, { error: "Invalid class selected (VI to X required)." });
+      }
+      const requestedClass = normalizeGradeServer(rawClass);
       const studentGrade = student ? normalizeGradeServer(student.student_class) : "";
       if (activeStudent && !adminOk && requestedClass && studentGrade && requestedClass !== studentGrade) {
         return send(res, 403, { error: `Access Denied: Your batch registration grants access only to Class ${studentGrade}.` });
@@ -2176,12 +2313,16 @@ const server = http.createServer(async (req, res) => {
     // --- Study Notes for Class / Student ---
     if (req.method === "GET" && url.pathname === "/api/notes") {
       const student = studentSession(req);
-      const adminOk = isAdmin(req, url);
+      const adminOk = isAdmin(req);
       const activeStudent = student && (student.status === "active" || student.status === "verified");
       if (!activeStudent && !adminOk) {
         return send(res, 401, { error: "Please log in with an active student account to access study notes." });
       }
-      const requestedClass = normalizeGradeServer(url.searchParams.get("class"));
+      const rawClass = url.searchParams.get("class");
+      if (rawClass !== null && rawClass.trim() !== "" && !normalizeGradeServer(rawClass)) {
+        return send(res, 400, { error: "Invalid class selected (VI to X required)." });
+      }
+      const requestedClass = normalizeGradeServer(rawClass);
       const studentGrade = student ? normalizeGradeServer(student.student_class) : "";
       if (activeStudent && !adminOk && requestedClass && studentGrade && requestedClass !== studentGrade) {
         return send(res, 403, { error: `Access Denied: Your batch registration grants access only to Class ${studentGrade}.` });
@@ -2202,6 +2343,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/progress") {
       const student = studentSession(req);
       if (!student) return send(res, 401, { error: "Please log in to view your progress." });
+      if (student.status !== "active" && student.status !== "verified") {
+        clearStudentSession(req, res);
+        return send(res, 403, { error: "Active enrollment required." });
+      }
 
       const totalLessons = db.prepare("SELECT COUNT(*) AS count FROM lessons WHERE student_class = ?").get(student.student_class).count;
       const viewedRows = db.prepare(`
@@ -2280,7 +2425,7 @@ const server = http.createServer(async (req, res) => {
       const auth = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       const cronSecret = String(process.env.CRON_SECRET || "").trim();
       const cronAuth = Boolean(cronSecret && auth && safeCompareToken(auth, cronSecret));
-      if (!cronAuth && !(req.method === "POST" && isAdmin(req, url))) {
+      if (!cronAuth && !(req.method === "POST" && isAdmin(req))) {
         return send(res, 401, { error: "Unauthorized cron trigger. Use POST with Admin auth or Bearer CRON_SECRET." });
       }
       const dryRun = url.searchParams.get("dryRun") === "1";

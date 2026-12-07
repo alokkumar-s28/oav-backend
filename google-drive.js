@@ -67,28 +67,33 @@ function getCredentials() {
 }
 
 function getWebhookUrl() {
-  const url = readEnvSetting("GOOGLE_DRIVE_WEBHOOK_URL");
-  return url && /^https:\/\/script\.google(usercontent)?\.com\//i.test(url) ? url : "";
+  const url = String(readEnvSetting("GOOGLE_DRIVE_WEBHOOK_URL") || "").trim();
+  if (!url || /your_/i.test(url) || !/^https:\/\/script\.google(usercontent)?\.com\//i.test(url)) {
+    return "";
+  }
+  return url;
 }
 
 function getSecretKey() {
-  return String(readEnvSetting("OAV_DRIVE_SECRET_KEY") || "").trim();
+  const key = String(readEnvSetting("OAV_DRIVE_SECRET_KEY") || "").trim();
+  if (!key || /your_/i.test(key)) return "";
+  return key;
 }
 
 function getFolderId(type = "photos") {
   if (type === "payments") {
-    const payFolder = readEnvSetting("GOOGLE_DRIVE_PAYMENTS_FOLDER_ID");
-    if (payFolder && payFolder !== "your_google_drive_folder_id_here") return payFolder;
+    const payFolder = String(readEnvSetting("GOOGLE_DRIVE_PAYMENTS_FOLDER_ID") || "").trim();
+    if (payFolder && !/your_/i.test(payFolder)) return payFolder;
   }
-  const folder = readEnvSetting("GOOGLE_DRIVE_FOLDER_ID");
-  return folder && folder !== "your_google_drive_folder_id_here" ? folder : "";
+  const folder = String(readEnvSetting("GOOGLE_DRIVE_FOLDER_ID") || "").trim();
+  return folder && !/your_/i.test(folder) ? folder : "";
 }
 
 /**
  * Returns true if Google Drive service account or Google Apps Script Webhook is configured.
  */
 function isGoogleDriveConfigured() {
-  if (getWebhookUrl()) return true;
+  if (getWebhookUrl() && getSecretKey()) return true;
   const creds = getCredentials();
   const folderId = getFolderId();
   return Boolean(creds && folderId);
@@ -174,14 +179,23 @@ async function uploadViaWebhook(payload) {
     ...payload
   };
 
-  const res = await fetch(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(securePayload)
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  let res;
+  try {
+    res = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(securePayload),
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.success) {
+  const fileUrl = data.fileUrl || data.webViewLink || data.url || "";
+  if (!res.ok || data.success === false || !fileUrl) {
     throw new Error(data.error || `Webhook upload failed with status ${res.status}`);
   }
 
@@ -204,11 +218,11 @@ async function uploadStudentPhotoToDrive({ photoData, studentName, enrollmentId,
   const safeName = (studentName || "Student").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
   const safeId = (enrollmentId || "UNKNOWN").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
   const safeClass = (studentClass || "").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-  const fileName = `PHOTO_${safeId}_${safeName}${safeClass ? `_Class_${safeClass}` : ""}.${ext}`;
+  const fileName = `PHOTO_${safeId}_${safeName}${safeClass ? `_Class_${safeClass}` : ""}_${Date.now()}.${ext}`;
   const description = `Student Identity Photo for ${studentName} (Enrollment: ${enrollmentId}, Class: ${studentClass || "N/A"})`;
 
   // 1. Try Google Apps Script Webhook first if configured
-  if (getWebhookUrl()) {
+  if (getWebhookUrl() && getSecretKey()) {
     try {
       return await uploadViaWebhook({
         folderType: "photos",
@@ -264,11 +278,11 @@ async function uploadPaymentScreenshotToDrive({ screenshotData, studentName, enr
   const safeTx = (transactionId || "NoUTR").trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
   const safeDate = (paymentDate || new Date().toISOString().slice(0, 10)).replace(/[^0-9-]/g, "");
 
-  const fileName = `PAYMENT_PROOF_${safeId}_${safeName}_UTR_${safeTx}_${safeDate}.${ext}`;
+  const fileName = `PAYMENT_PROOF_${safeId}_${safeName}_UTR_${safeTx}_${safeDate}_${Date.now()}.${ext}`;
   const description = `Payment Proof Screenshot (₹${amount || 500}) for ${studentName} (Enrollment: ${enrollmentId}) - UTR: ${transactionId || "N/A"}`;
 
   // 1. Try Google Apps Script Webhook first if configured
-  if (getWebhookUrl()) {
+  if (getWebhookUrl() && getSecretKey()) {
     try {
       return await uploadViaWebhook({
         folderType: "payments",

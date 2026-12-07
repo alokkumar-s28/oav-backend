@@ -25,3 +25,4 @@ echo Deployment finished!
 echo Edge API URL: https://bnlymzocydhmpuzmiwlz.supabase.co/functions/v1/api
 echo ========================================================
 pause
+

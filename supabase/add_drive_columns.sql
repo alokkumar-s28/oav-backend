@@ -21,7 +21,7 @@ DO $$
 BEGIN
     ALTER TABLE public.students DROP CONSTRAINT IF EXISTS students_status_check;
     ALTER TABLE public.students ADD CONSTRAINT students_status_check 
-        CHECK (status IN ('pending_payment', 'payment_review', 'active', 'suspended', 'rejected'));
+        CHECK (status IN ('pending_payment', 'payment_review', 'active', 'verified', 'suspended', 'rejected'));
 EXCEPTION
     WHEN OTHERS THEN NULL;
 END $$;

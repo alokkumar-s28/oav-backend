@@ -103,7 +103,14 @@ function doPost(e) {
     }
 
     // 2. Extract and Validate File Data
-    var folderType = data.folderType === "payments" || data.action === "upload_payment" || data.action === "upload_payment_screenshot"
+    var rawFolderType = data.folderType !== undefined ? String(data.folderType).trim() : "";
+    if (rawFolderType && rawFolderType !== "payments" && rawFolderType !== "photos") {
+      return createJsonResponse({
+        success: false,
+        error: "400 Bad Request: Invalid folderType. Only 'photos' or 'payments' permitted."
+      }, 400);
+    }
+    var folderType = (rawFolderType === "payments" || data.action === "upload_payment" || data.action === "upload_payment_screenshot")
       ? "payments"
       : "photos";
     var base64Data = data.base64Data || data.fileData || data.screenshotData || data.photoData;
@@ -193,8 +200,8 @@ function doPost(e) {
     var file = targetFolder.createFile(blob);
     if (description) file.setDescription(description);
 
-    // 8. Sharing policy: Keep individual file accessible only if OAV_PUBLIC_IMAGE_LINKS != "false"
-    var allowLinkView = PropertiesService.getScriptProperties().getProperty("OAV_PUBLIC_IMAGE_LINKS") !== "false";
+    // 8. Sharing policy: Private by default; public link only when OAV_PUBLIC_IMAGE_LINKS === "true"
+    var allowLinkView = PropertiesService.getScriptProperties().getProperty("OAV_PUBLIC_IMAGE_LINKS") === "true";
     try {
       if (allowLinkView) {
         file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
@@ -234,7 +241,12 @@ function doGet() {
 
 function getOrCreatePrivateFolder(folderName) {
   var folders = DriveApp.getFoldersByName(folderName);
-  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);
+  var folder = null;
+  while (folders.hasNext()) {
+    var cand = folders.next();
+    if (!cand.isTrashed()) { folder = cand; break; }
+  }
+  if (!folder) folder = DriveApp.createFolder(folderName);
   try {
     folder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
   } catch (e) {}
@@ -243,7 +255,12 @@ function getOrCreatePrivateFolder(folderName) {
 
 function getOrCreatePrivateSubFolder(parentFolder, subFolderName) {
   var folders = parentFolder.getFoldersByName(subFolderName);
-  var folder = folders.hasNext() ? folders.next() : parentFolder.createFolder(subFolderName);
+  var folder = null;
+  while (folders.hasNext()) {
+    var cand = folders.next();
+    if (!cand.isTrashed()) { folder = cand; break; }
+  }
+  if (!folder) folder = parentFolder.createFolder(subFolderName);
   try {
     folder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
   } catch (e) {}
