@@ -413,6 +413,8 @@ serve(async (req: Request) => {
       return jsonResponse(req, {
         status: "online",
         engine: "OAV Mantra Edge Security Gateway",
+        dbConfigured: Boolean(supabaseUrl && supabaseKey),
+        adminConfigured: Boolean(getEnv("ADMIN_TOKEN")),
         timestamp: new Date().toISOString(),
       });
     }
@@ -494,7 +496,16 @@ serve(async (req: Request) => {
         status: "pending_payment",
       };
       const { error } = await insertWithSchemaFallback("students", payload);
-      if (error) return jsonResponse(req, { error: error.message }, 400);
+      if (error) {
+        const msg = String(error.message || "");
+        if ((error as any).code === "23505" || /duplicate key|unique constraint/i.test(msg)) {
+          return jsonResponse(req, {
+            code: "LEGACY_UNIQUE_CONSTRAINT",
+            error: "Database has an older unique restriction on mobile or email. Admin: run supabase/add_single_session_lock.sql in Supabase SQL Editor."
+          }, 409);
+        }
+        return jsonResponse(req, { error: msg || "Enrollment failed." }, 400);
+      }
       return jsonResponse(req, { success: true, enrollmentId: enrollment_id }, 201);
     }
 
