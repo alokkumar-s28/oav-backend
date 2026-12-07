@@ -20,15 +20,19 @@ ALTER TABLE IF EXISTS public.announcements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.quiz_results ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.class_alert_logs ENABLE ROW LEVEL SECURITY;
 
--- 2. Drop all legacy permissive "Public ... policy" rules
+-- 2. Drop all legacy permissive policies (singular and plural variants)
 DROP POLICY IF EXISTS "Public student policy" ON public.students;
+DROP POLICY IF EXISTS "Public students policy" ON public.students;
 DROP POLICY IF EXISTS "Public payment policy" ON public.payments;
+DROP POLICY IF EXISTS "Public payments policy" ON public.payments;
 DROP POLICY IF EXISTS "Public courses policy" ON public.courses;
 DROP POLICY IF EXISTS "Public lessons policy" ON public.lessons;
 DROP POLICY IF EXISTS "Public progress policy" ON public.lesson_progress;
+DROP POLICY IF EXISTS "Public lesson progress policy" ON public.lesson_progress;
 DROP POLICY IF EXISTS "Public study notes policy" ON public.study_notes;
 DROP POLICY IF EXISTS "Public announcements policy" ON public.announcements;
 DROP POLICY IF EXISTS "Public quiz results policy" ON public.quiz_results;
+DROP POLICY IF EXISTS "Public read active announcements" ON public.announcements;
 
 DROP POLICY IF EXISTS "Enable public enrollment insert" ON public.students;
 DROP POLICY IF EXISTS "Enable public payment submission" ON public.payments;
@@ -61,15 +65,19 @@ GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
 -- 4. Public read-only access ONLY to non-sensitive catalog courses & active notices
+REVOKE ALL ON public.courses FROM anon, authenticated;
+REVOKE ALL ON public.announcements FROM anon, authenticated;
 GRANT SELECT ON public.courses TO anon, authenticated;
 GRANT SELECT ON public.announcements TO anon, authenticated;
 
 CREATE POLICY "Public read published courses"
     ON public.courses FOR SELECT
+    TO anon, authenticated
     USING (published = TRUE);
 
 CREATE POLICY "Public read active announcements"
     ON public.announcements FOR SELECT
+    TO anon, authenticated
     USING (is_active = TRUE);
 
 -- 5. Force RLS even for table owners where appropriate (service_role retains bypassrls)

@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS public.class_alert_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_class_alert_logs_enrollment ON public.class_alert_logs(enrollment_id);
+CREATE INDEX IF NOT EXISTS idx_class_alert_logs_lesson_id ON public.class_alert_logs(lesson_id);
 CREATE INDEX IF NOT EXISTS idx_class_alert_logs_sent_at ON public.class_alert_logs(sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lesson_progress_lesson_id ON public.lesson_progress(lesson_id);
 
 -- Enable strict RLS on class_alert_logs (deny anon/authenticated direct access; server uses service_role)
 ALTER TABLE public.class_alert_logs ENABLE ROW LEVEL SECURITY;
