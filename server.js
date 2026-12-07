@@ -2051,8 +2051,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const record = {
         enrollmentId: clean(body.enrollmentId, 35),
-        name: clean(body.name, 80),
-        mobile: clean(body.mobile, 10),
+        name: clean(body.name || body.fullName, 80),
+        mobile: normalizeIndianMobile(body.mobile),
         email: clean(body.email, 120).toLowerCase(),
         studentClass: clean(body.class || body.studentClass, 4).toUpperCase(),
         city: clean(body.city, 60),
@@ -2064,6 +2064,7 @@ const server = http.createServer(async (req, res) => {
         !/^[A-Za-z .'-]{2,80}$/.test(record.name) ||
         !/^[6-9]\d{9}$/.test(record.mobile) ||
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(record.email) ||
+        /\.(con|cmo|ocm|cim)$/i.test(record.email) ||
         !/^(VI|VII|VIII|IX|X)$/i.test(record.studentClass) ||
         !record.city) {
         return send(res, 400, { error: "Please provide valid student enrollment details." });

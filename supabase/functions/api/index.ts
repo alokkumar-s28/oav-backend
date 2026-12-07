@@ -51,8 +51,12 @@ function getEnv(key: string): string {
   return String(denoObj?.env?.get(key) || "").trim();
 }
 
-const supabaseUrl = getEnv("SUPABASE_URL") || "https://bnlymzocydhmpuzmiwlz.supabase.co";
-const supabaseKey = getEnv("SUPABASE_SERVICE_ROLE_KEY") || getEnv("SUPABASE_ANON_KEY");
+const supabaseUrl = getEnv("SUPABASE_URL") || getEnv("NEXT_PUBLIC_SUPABASE_URL") || "https://bnlymzocydhmpuzmiwlz.supabase.co";
+const supabaseKey =
+  getEnv("SUPABASE_SERVICE_ROLE_KEY") ||
+  getEnv("SUPABASE_SECRET_KEY") ||
+  getEnv("SUPABASE_SERVICE_KEY") ||
+  getEnv("SUPABASE_ANON_KEY");
 const supabase = createClient(supabaseUrl, supabaseKey || "missing-key");
 
 function getAllowedCorsHeaders(req: Request): Record<string, string> {
@@ -144,6 +148,7 @@ function isValidEmail(raw: unknown): boolean {
   const [local, domain] = parts;
   if (!local || local.length > 64 || !domain || domain.length > 100) return false;
   if (local.startsWith(".") || local.endsWith(".")) return false;
+  if (/\.(con|cmo|ocm|cim)$/i.test(domain)) return false;
   return /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(local) &&
     /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(domain);
 }
@@ -244,7 +249,13 @@ function parseCookies(req: Request): Record<string, string> {
 }
 
 function getStudentSessionSecret(): string {
-  return getEnv("STUDENT_SESSION_SECRET") || getEnv("ADMIN_TOKEN") || getEnv("SUPABASE_SERVICE_ROLE_KEY");
+  return (
+    getEnv("STUDENT_SESSION_SECRET") ||
+    getEnv("ADMIN_TOKEN") ||
+    getEnv("SUPABASE_SERVICE_ROLE_KEY") ||
+    getEnv("SUPABASE_SECRET_KEY") ||
+    getEnv("SUPABASE_SERVICE_KEY")
+  );
 }
 
 async function isAdminAuthorized(req: Request, validToken: string): Promise<boolean> {
