@@ -274,15 +274,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   try {
     const upstreamRes = await fetch(`${supabaseUrl}/rest/v1/${epCheck.cleanEndpoint}`, fetchInit);
-    const respBytes = await upstreamRes.arrayBuffer();
+    const isNullBodyStatus = upstreamRes.status === 204 || upstreamRes.status === 205 || upstreamRes.status === 304;
+    const responseBody = isNullBodyStatus ? null : await upstreamRes.arrayBuffer();
+    if (isNullBodyStatus) {
+      await upstreamRes.body?.cancel().catch(() => {});
+    }
     const outHeaders = new Headers();
-    const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
-    outHeaders.set("Content-Type", contentType);
+    if (!isNullBodyStatus) {
+      const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
+      outHeaders.set("Content-Type", contentType);
+    }
     const contentRange = upstreamRes.headers.get("content-range");
     if (contentRange) outHeaders.set("Content-Range", contentRange);
     outHeaders.set("Cache-Control", "no-store");
 
-    return new Response(respBytes, {
+    return new Response(responseBody, {
       status: upstreamRes.status,
       headers: outHeaders,
     });
