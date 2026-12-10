@@ -375,6 +375,48 @@ async function sendStudentStatusEmail({ to, studentName, enrollmentId, studentCl
   }
 }
 
+async function sendStudentEnrollmentEmailServer({ to, studentName, enrollmentId, studentClass, mobile }) {
+  const email = String(to || "").trim();
+  if (!email || !email.includes("@") || !nodemailer || !SMTP_USER || !SMTP_PASS) {
+    return { sent: false };
+  }
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: { user: SMTP_USER, pass: SMTP_PASS }
+    });
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background: #ffffff;">
+        <div style="background: linear-gradient(135deg, #1e293b, #0f172a); padding: 24px; text-align: center; color: #ffffff;">
+          <h1 style="margin: 0; font-size: 22px;">OAV MANTRA</h1>
+          <p style="margin: 6px 0 0; color: #94a3b8; font-size: 13px;">Student Enrollment Saved</p>
+        </div>
+        <div style="padding: 24px;">
+          <h2 style="margin: 0 0 12px; color: #0f172a; font-size: 18px;">Hello ${escHtmlServer(studentName || "Student")},</h2>
+          <p style="margin: 0 0 16px; color: #334155; font-size: 14px; line-height: 1.6;">Your registration details are saved. Complete the Rs. 500 registration payment to unlock your batch.</p>
+          <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; font-size: 13px; color: #1e293b; margin-bottom: 18px;">
+            <div><strong>Enrollment ID:</strong> ${escHtmlServer(enrollmentId)}</div>
+            <div><strong>Class:</strong> Class ${escHtmlServer(studentClass || "VI")}</div>
+            <div><strong>Mobile:</strong> ${escHtmlServer(mobile || "")}</div>
+          </div>
+        </div>
+      </div>
+    `;
+    const info = await transporter.sendMail({
+      from: `"OAV Mantra" <${SMTP_USER}>`,
+      to: email,
+      subject: `[OAV Mantra] Enrollment Saved — ID: ${enrollmentId}`,
+      html
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[Email Service] Student enrollment email error:", err.message);
+    return { sent: false, error: err.message };
+  }
+}
+
 async function sendIncompleteClassEmailBackup({ student, lesson, alertType, parentMobile }) {
   const email = String(student?.email || "").trim();
   if (!email || !email.includes("@") || !nodemailer || !SMTP_USER || !SMTP_PASS) {
@@ -2087,6 +2129,13 @@ const server = http.createServer(async (req, res) => {
           student: { ...record, enrollmentId: existing.enrollment_id },
           req
         }).catch(err => console.warn("[Email Notification] Enrollment alert error:", err.message));
+        sendStudentEnrollmentEmailServer({
+          to: record.email,
+          studentName: record.name,
+          enrollmentId: existing.enrollment_id,
+          studentClass: record.studentClass,
+          mobile: record.mobile
+        }).catch(() => {});
 
         return send(res, 200, { success: true, enrollmentId: existing.enrollment_id, updated: true });
       }
@@ -2110,6 +2159,13 @@ const server = http.createServer(async (req, res) => {
         student: record,
         req
       }).catch(err => console.warn("[Email Notification] Enrollment alert error:", err.message));
+      sendStudentEnrollmentEmailServer({
+        to: record.email,
+        studentName: record.name,
+        enrollmentId: record.enrollmentId,
+        studentClass: record.studentClass,
+        mobile: record.mobile
+      }).catch(() => {});
 
       return send(res, 201, { success: true, enrollmentId: record.enrollmentId });
     }

@@ -102,21 +102,22 @@ function pruneAndRecordJti(jti: string, expSec: number, nowSec: number): boolean
   return true;
 }
 
-function resolveServiceKey(): string {
-  const legacy = String(Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
-  if (legacy) return legacy;
+function resolveServiceKeys(): string[] {
+  const keys: string[] = [];
   const secretJson = String(Deno.env.get("SUPABASE_SECRET_KEYS") || "").trim();
   if (secretJson) {
     try {
       const parsed = JSON.parse(secretJson);
       if (parsed && typeof parsed.default === "string" && parsed.default.trim()) {
-        return parsed.default.trim();
+        keys.push(parsed.default.trim());
       }
     } catch {
       // Ignore malformed JSON secret dictionary
     }
   }
-  return "";
+  const legacy = String(Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
+  if (legacy && !keys.includes(legacy)) keys.push(legacy);
+  return keys;
 }
 
 function validateEndpoint(rawEndpoint: string): { ok: true; cleanEndpoint: string } | { ok: false; error: string } {
@@ -240,62 +241,85 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const supabaseUrl = String(Deno.env.get("SUPABASE_URL") || "").replace(/\/+$/, "");
-  const serviceKey = resolveServiceKey();
-  if (!supabaseUrl || !serviceKey) {
+  const serviceKeys = resolveServiceKeys();
+  if (!supabaseUrl || serviceKeys.length === 0) {
     return jsonErr("Supabase Edge runtime database credentials unavailable.", 503, "EDGE_DB_UNAVAILABLE");
   }
 
-  const upstreamHeaders: Record<string, string> = {
-    apikey: serviceKey,
-    Accept: "application/json",
-  };
-  if (!serviceKey.startsWith("sb_secret_")) {
-    upstreamHeaders.Authorization = `Bearer ${serviceKey}`;
-  }
-  if (prefer && !/[\r\n]/.test(prefer)) {
-    upstreamHeaders.Prefer = prefer;
-  }
-  if (range && !/[\r\n]/.test(range)) {
-    upstreamHeaders.Range = range;
-  }
+  const executeAttempt = async (serviceKey: string): Promise<{ status: number; body: ArrayBuffer | null; contentType: string; contentRange: string | null; textPreview: string }> => {
+    const upstreamHeaders: Record<string, string> = {
+      apikey: serviceKey,
+      Accept: "application/json",
+    };
+    if (!serviceKey.startsWith("sb_secret_")) {
+      upstreamHeaders.Authorization = `Bearer ${serviceKey}`;
+    }
+    if (prefer && !/[\r\n]/.test(prefer)) {
+      upstreamHeaders.Prefer = prefer;
+    }
+    if (range && !/[\r\n]/.test(range)) {
+      upstreamHeaders.Range = range;
+    }
 
-  const fetchInit: RequestInit = {
-    method,
-    headers: upstreamHeaders,
-  };
-  if (method !== "GET" && bodyText !== "") {
-    upstreamHeaders["Content-Type"] = "application/json";
-    fetchInit.body = bodyText;
-  }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const fetchInit: RequestInit = {
+      method,
+      headers: upstreamHeaders,
+      signal: controller.signal,
+    };
+    if (method !== "GET" && bodyText !== "") {
+      upstreamHeaders["Content-Type"] = "application/json";
+      fetchInit.body = bodyText;
+    }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
-  fetchInit.signal = controller.signal;
+    try {
+      const upstreamRes = await fetch(`${supabaseUrl}/rest/v1/${epCheck.cleanEndpoint}`, fetchInit);
+      const isNullBodyStatus = upstreamRes.status === 204 || upstreamRes.status === 205 || upstreamRes.status === 304;
+      const body = isNullBodyStatus ? null : await upstreamRes.arrayBuffer();
+      if (isNullBodyStatus) {
+        await upstreamRes.body?.cancel().catch(() => {});
+      }
+      const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
+      const contentRange = upstreamRes.headers.get("content-range");
+      let textPreview = "";
+      if (body && upstreamRes.status >= 400 && body.byteLength < 1024) {
+        try { textPreview = new TextDecoder().decode(body); } catch {}
+      }
+      return { status: upstreamRes.status, body, contentType, contentRange, textPreview };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   try {
-    const upstreamRes = await fetch(`${supabaseUrl}/rest/v1/${epCheck.cleanEndpoint}`, fetchInit);
-    const isNullBodyStatus = upstreamRes.status === 204 || upstreamRes.status === 205 || upstreamRes.status === 304;
-    const responseBody = isNullBodyStatus ? null : await upstreamRes.arrayBuffer();
-    if (isNullBodyStatus) {
-      await upstreamRes.body?.cancel().catch(() => {});
+    let result = await executeAttempt(serviceKeys[0]);
+    const isTransientJwtSkew =
+      result.status >= 400 &&
+      /jwt issued at future|jwt expired|invalid jwt/i.test(result.textPreview);
+    const canRetryUpstream =
+      isTransientJwtSkew ||
+      (method === "GET" && (result.status === 502 || result.status === 503 || result.status === 504));
+
+    if (canRetryUpstream) {
+      await new Promise((r) => setTimeout(r, 250));
+      const fallbackKey = serviceKeys[1] || serviceKeys[0];
+      result = await executeAttempt(fallbackKey);
     }
+
     const outHeaders = new Headers();
-    if (!isNullBodyStatus) {
-      const contentType = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
-      outHeaders.set("Content-Type", contentType);
+    if (result.body !== null) {
+      outHeaders.set("Content-Type", result.contentType);
     }
-    const contentRange = upstreamRes.headers.get("content-range");
-    if (contentRange) outHeaders.set("Content-Range", contentRange);
+    if (result.contentRange) outHeaders.set("Content-Range", result.contentRange);
     outHeaders.set("Cache-Control", "no-store");
 
-    return new Response(responseBody, {
-      status: upstreamRes.status,
+    return new Response(result.body, {
+      status: result.status,
       headers: outHeaders,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Upstream database timeout.";
     return jsonErr(message, 502, "BRIDGE_UPSTREAM_ERROR");
-  } finally {
-    clearTimeout(timer);
   }
 });
